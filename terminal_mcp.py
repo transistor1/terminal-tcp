@@ -69,6 +69,13 @@ TERMINAL_ROWS = 30
 # Large/multiline Python scripts use run_python_script().
 MAX_COMMAND_CHARS = 768
 
+# Caller-input bounds for run_python_script().
+# Violations are rejected with ToolRejectedError.
+MIN_TIMEOUT_SECONDS = 1
+MAX_TIMEOUT_SECONDS = 120
+MIN_SCRIPT_OUTPUT_CHARS = 1
+MAX_SCRIPT_OUTPUT_CHARS = 65536
+
 # Limits for output retained in memory.
 MAX_BUFFER_CHARS = 262144
 MAX_READ_CHARS = 32768
@@ -128,6 +135,21 @@ def configure_logging(
         logger.addHandler(handler)
 
 
+class ToolRejectedError(ValueError):
+    """
+    Known caller-input validation failure.
+
+    Raised only for explicit input checks (empty or
+    overlong command, multiline write, unknown session,
+    out-of-range timeout/output, oversized source).
+
+    Logged as a concise TOOL_REJECTED line at INFO and
+    re-raised so the client still sees the error.
+    Arbitrary unexpected ValueError/Exception keeps
+    the ERROR traceback path.
+    """
+
+
 def traced(
     operation: str,
     name: str | None,
@@ -160,6 +182,17 @@ def traced(
             )
 
         return result
+
+    except ToolRejectedError as exc:
+        logger.info(
+            "TOOL_REJECTED op=%s session=%r "
+            "elapsed=%.3fs error=%s",
+            operation,
+            name,
+            time.monotonic() - started,
+            exc,
+        )
+        raise
 
     except Exception:
         logger.exception(
@@ -687,17 +720,17 @@ class TerminalSession:
         Multiline scripts must use run_python_script().
         """
         if not command.strip():
-            raise ValueError("Command cannot be empty")
+            raise ToolRejectedError("Command cannot be empty")
 
         if "\n" in command or "\r" in command:
-            raise ValueError(
+            raise ToolRejectedError(
                 "Multiline input is not supported by "
                 "write_console. Use run_python_script "
                 "for Python programs."
             )
 
         if len(command) > MAX_COMMAND_CHARS:
-            raise ValueError(
+            raise ToolRejectedError(
                 f"Command exceeds {MAX_COMMAND_CHARS} "
                 "characters. Use a script instead."
             )
@@ -805,18 +838,18 @@ class TerminalSession:
 
         The runner enforces the script timeout.
         """
-        if not 1 <= timeout_seconds <= 120:
-            raise ValueError(
+        if not MIN_TIMEOUT_SECONDS <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+            raise ToolRejectedError(
                 "timeout_seconds must be 1..120"
             )
 
-        if not 1024 <= max_output_chars <= 65536:
-            raise ValueError(
-                "max_output_chars must be 1024..65536"
+        if not MIN_SCRIPT_OUTPUT_CHARS <= max_output_chars <= MAX_SCRIPT_OUTPUT_CHARS:
+            raise ToolRejectedError(
+                "max_output_chars must be 1..65536"
             )
 
         if len(source) > 131072:
-            raise ValueError(
+            raise ToolRejectedError(
                 "Python source exceeds 128 KiB "
                 "of characters"
             )
@@ -1059,7 +1092,7 @@ _creating: set[str] = set()
 
 def validate_name(name: str):
     if not name or not name.strip():
-        raise ValueError("Session name cannot be empty")
+        raise ToolRejectedError("Session name cannot be empty")
 
 
 def get_session(name: str) -> TerminalSession:
@@ -1070,7 +1103,7 @@ def get_session(name: str) -> TerminalSession:
         session = _sessions.get(name)
 
     if session is None:
-        raise ValueError(
+        raise ToolRejectedError(
             f"Unknown session {name!r}. "
             "Call begin_session(name) first."
         )
@@ -1095,7 +1128,7 @@ def begin_session(name: str) -> int:
 
         with _sessions_lock:
             if name in _sessions or name in _creating:
-                raise ValueError(
+                raise ToolRejectedError(
                     f"Session {name!r} already exists"
                 )
 
@@ -1181,8 +1214,10 @@ def session_status(name: str) -> dict:
 
 @mcp.tool(
     description=(
-        "Submit ONE short command to an existing named "
-        "terminal. Does not wait for execution to finish. "
+        "Submit ONE short single-line command of at most "
+        "768 characters to an existing named terminal. "
+        "Longer or multiline input is rejected. "
+        "Does not wait for execution to finish. "
         "Returns number of characters written. "
         "Command submissions are bounded and may time out. "
         "If a write times out, it might still complete; "
@@ -1267,8 +1302,9 @@ def clear_console_output(name: str) -> int:
         "current directory and environment. "
         "The source is staged in a temporary file instead "
         "of being typed into the PTY. "
-        "Enforces a timeout of 1-120 seconds, captures "
-        "bounded output, and returns status and exit code. "
+        "timeout_seconds must be 1-120. max_output_chars "
+        "must be 1-65536; excess output is truncated with "
+        "a notice. Returns status and exit code. "
         "Only one Python script may run per session."
     )
 )
