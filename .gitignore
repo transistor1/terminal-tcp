@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+terminal.log
+*.log
+terminal_mcp.yaml
+*.bak-*
+.DS_Store
