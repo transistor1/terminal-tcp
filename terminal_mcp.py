@@ -33,6 +33,7 @@ Endpoint:
 """
 
 import argparse
+import base64
 import logging
 import os
 import platform
@@ -54,6 +55,7 @@ from pathlib import Path
 from typing import Callable
 
 from mcp.server import MCPServer
+from mcp.types import ImageContent
 
 
 # ============================================================
@@ -1323,6 +1325,42 @@ def run_python_script(
             max_output_chars,
         ),
     )
+
+
+
+@mcp.tool(
+    description=(
+        "Return an image file on this Mac as native MCP image content, "
+        "not Base64 text. Supports PNG, JPEG, and WebP up to 8 MiB. "
+        "The file must be under the current user's home directory. "
+        "Useful for attaching generated Git graph images directly to ChatGPT."
+    ),
+    structured_output=False,
+)
+def read_image_file(path: str) -> ImageContent:
+    """Transfer an image losslessly via the MCP image-content channel."""
+    if not path or not path.strip():
+        raise ToolRejectedError("Image path cannot be empty")
+    candidate = Path(path).expanduser().resolve(strict=True)
+    home = Path.home().resolve()
+    if not candidate.is_relative_to(home) or not candidate.is_file():
+        raise ToolRejectedError("Image must be a file under the user's home directory")
+    types = {".png": "image/png", ".jpg": "image/jpeg",
+             ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    mime = types.get(candidate.suffix.lower())
+    if not mime:
+        raise ToolRejectedError("Only PNG, JPEG, and WebP images are supported")
+    if candidate.stat().st_size > 8 * 1024 * 1024:
+        raise ToolRejectedError("Image exceeds 8 MiB limit")
+    data = candidate.read_bytes()
+    signatures = {
+        "image/png": data.startswith(bytes.fromhex("89504e470d0a1a0a")),
+        "image/jpeg": data.startswith(bytes.fromhex("ffd8ff")),
+        "image/webp": data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+    }
+    if not signatures[mime]:
+        raise ToolRejectedError("File content does not match image format")
+    return ImageContent(data=base64.b64encode(data).decode("ascii"), mimeType=mime)
 
 
 # ============================================================
