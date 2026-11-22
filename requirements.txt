@@ -1,0 +1,5 @@
+# Cross-platform Terminal MCP server (verified 2026-11-22)
+# The Terminal MCP uses MCP SDK v2. Sunnyroll core uses an independent venv with MCP v1.
+mcp==2.3.0
+pexpect==4.9.0; platform_system != "Windows"
+pywinpty==3.1.2; platform_system == "Windows"
