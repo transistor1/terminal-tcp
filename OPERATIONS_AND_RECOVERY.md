@@ -29,6 +29,8 @@ cd "$HOME/Documents/repos/terminal-mcp"
 
 The **current working copy** of `start_mcp.sh` runs `.venv/bin/python terminal_mcp.py -vv --log-file terminal.log` in the background and starts `tunnel-client run --profile terminal-mac-mcp`. Its shell traps attempt to stop **both** children when the launcher exits. This `.venv/bin/python` change was **already locally modified before this document**; keep it, but review/commit it separately rather than accidentally bundling unrelated changes. If restoring an older commit, inspect the script: an older version called unqualified `python` instead.
 
+On Windows, launch start_mcp_windows.cmd from the repository. It starts the Python MCP server, waits for its local listener, then starts the tunnel client; Ctrl+C or either process exiting stops the paired processes. Set CONTROL_PLANE_TUNNEL_ID and CONTROL_PLANE_API_KEY in the Windows environment before launch. Optional overrides are TERMINAL_MCP_PYTHON and TERMINAL_MCP_TUNNEL_EXE. The script checks required dependencies and port conflicts and writes process logs under logs/. It never stores tunnel credentials in the repository.
+
 For an independent local-only test (no cloud tunnel), run the server in a terminal:
 
 ```sh
