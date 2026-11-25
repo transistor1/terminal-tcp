@@ -1,6 +1,6 @@
 #!/bin/zsh
 
-python terminal_mcp.py -vv --log-file terminal.log &
+.venv/bin/python terminal_mcp.py -vv --log-file terminal.log &
 python_pid=$!
 
 tunnel-client run --profile terminal-mac-mcp &
