@@ -1,0 +1,127 @@
+/* Terminal MCP dashboard: responsive read-only layout. */
+:root {
+  --bg: #101418;
+  --panel: #171d24;
+  --text: #d7dee6;
+  --muted: #8b96a3;
+  --accent: #4da3ff;
+  --ok: #3fb96f;
+  --warn: #e0a63c;
+  --bad: #e05c5c;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 0.75em;
+  flex-wrap: wrap;
+  padding: 0.6em 1em;
+  background: var(--panel);
+  border-bottom: 1px solid #2a333e;
+}
+.topbar h1 { font-size: 1.1em; margin: 0; }
+.badge {
+  background: #12351f;
+  color: var(--ok);
+  border: 1px solid var(--ok);
+  border-radius: 1em;
+  padding: 0.1em 0.7em;
+  font-size: 0.8em;
+}
+#auth-form { display: flex; gap: 0.4em; align-items: center; }
+#token-input {
+  background: #0b0e12;
+  color: var(--text);
+  border: 1px solid #2a333e;
+  border-radius: 4px;
+  padding: 0.3em 0.5em;
+  max-width: 12em;
+}
+button {
+  background: #243041;
+  color: var(--text);
+  border: 1px solid #3a4759;
+  border-radius: 4px;
+  padding: 0.3em 0.8em;
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+#conn-status { color: var(--muted); font-size: 0.9em; }
+#conn-status.up { color: var(--ok); }
+.layout {
+  display: grid;
+  grid-template-columns: minmax(14em, 20em) 1fr;
+  gap: 1em;
+  padding: 1em;
+}
+@media (max-width: 60em) {
+  .layout { grid-template-columns: 1fr; }
+}
+.sessions, .views { min-width: 0; }
+.sessions h2, .views h2 {
+  font-size: 1em;
+  margin: 0 0 0.4em 0;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.hint { color: var(--muted); font-size: 0.9em; }
+#session-list { list-style: none; margin: 0; padding: 0; }
+#session-list li {
+  background: var(--panel);
+  border: 1px solid #2a333e;
+  border-radius: 6px;
+  padding: 0.5em 0.7em;
+  margin-bottom: 0.5em;
+}
+#session-list .sname { font-weight: 600; overflow-wrap: anywhere; }
+#session-list .meta { color: var(--muted); font-size: 0.85em; }
+.health { font-weight: 600; }
+.health.busy { color: var(--warn); }
+.health.unknown { color: var(--muted); }
+.health.exited { color: var(--bad); }
+#view-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(34em, 100%), 1fr));
+  gap: 1em;
+}
+.view {
+  background: #000;
+  border: 1px solid #2a333e;
+  border-radius: 6px;
+  overflow: hidden;
+  min-width: 0;
+}
+.view-header {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+  padding: 0.4em 0.6em;
+  background: var(--panel);
+  flex-wrap: wrap;
+}
+.view-header .vname { font-weight: 600; overflow-wrap: anywhere; }
+.view-header .spacer { flex: 1; }
+.gap-banner, .info-banner {
+  padding: 0.4em 0.7em;
+  font-size: 0.85em;
+  display: none;
+}
+.gap-banner.show, .info-banner.show { display: block; }
+.gap-banner { background: #3d2c10; color: #f0c46c; }
+.info-banner { background: #10283d; color: #8fc3ff; }
+.term { height: 24em; padding: 0.3em; }
+.term .xterm { height: 100%; }
+.footer {
+  padding: 0.7em 1em;
+  color: var(--muted);
+  font-size: 0.85em;
+  border-top: 1px solid #2a333e;
+}

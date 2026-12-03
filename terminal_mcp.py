@@ -1091,6 +1091,13 @@ class TerminalSession:
         # Always invoked OUTSIDE all session locks.
         self._process_observer = None
 
+        # Session-incarnation identity: unique per
+        # TerminalSession instance. A reused name (end +
+        # begin) gets a NEW incarnation, so dashboard
+        # clients can detect the swap and never mix replay
+        # streams across name reuse.
+        self.incarnation = uuid.uuid4().hex
+
     def _ensure_observability_state(self):
         """Lazily init state for stubs bypassing __init__.
 
@@ -1127,6 +1134,8 @@ class TerminalSession:
             self.last_output_mono = None
         if not hasattr(self, "_process_observer"):
             self._process_observer = None
+        if not hasattr(self, "incarnation"):
+            self.incarnation = uuid.uuid4().hex
 
     def _record_submit(self):
         """Record last submitted-command time. Never raises.
@@ -1958,6 +1967,9 @@ class TerminalSession:
 
         return {
             "name": getattr(self, "name", None),
+            "incarnation": getattr(
+                self, "incarnation", None
+            ),
             "pid": getattr(self, "pid", None),
             "alive": alive,
             "created_wall": created_wall,
@@ -2103,6 +2115,7 @@ class TerminalSession:
         closed = pre["closed"]
         name = getattr(self, "name", None)
         pid = getattr(self, "pid", None)
+        incarnation = getattr(self, "incarnation", None)
         system = getattr(
             self, "system", platform.system()
         )
@@ -2128,6 +2141,7 @@ class TerminalSession:
             }
             return {
                 "name": name,
+                "incarnation": incarnation,
                 "pid": pid,
                 "alive": False,
                 "health": "exited",
@@ -2236,6 +2250,7 @@ class TerminalSession:
             raw_tree_exit = process_tree
             return {
                 "name": name,
+                "incarnation": incarnation,
                 "pid": pid,
                 "alive": False,
                 "health": "exited",
@@ -2343,6 +2358,7 @@ class TerminalSession:
 
         return {
             "name": name,
+            "incarnation": incarnation,
             "pid": pid,
             "alive": True,
             "health": health,
@@ -3012,6 +3028,45 @@ if __name__ == "__main__":
         default=MCP_PORT,
     )
 
+    parser.add_argument(
+        "--dashboard",
+        action="store_true",
+        help=(
+            "Enable the opt-in read-only local web "
+            "dashboard (disabled by default). Requires "
+            "--dashboard-token."
+        ),
+    )
+
+    parser.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=9002,
+        help="Dashboard HTTP port (default 9002).",
+    )
+
+    parser.add_argument(
+        "--dashboard-token",
+        default=os.environ.get(
+            "TERMINAL_MCP_DASHBOARD_TOKEN"
+        ),
+        help=(
+            "Dashboard bearer token (or env "
+            "TERMINAL_MCP_DASHBOARD_TOKEN). Required "
+            "when --dashboard is set."
+        ),
+    )
+
+    parser.add_argument(
+        "--dashboard-allow-lan",
+        action="store_true",
+        help=(
+            "Bind the dashboard on all interfaces for "
+            "authenticated LAN use (phones/tablets). "
+            "Default binds 127.0.0.1 only. See README."
+        ),
+    )
+
     args = parser.parse_args()
 
     verbosity = (
@@ -3037,10 +3092,41 @@ if __name__ == "__main__":
 
     # No default sessions are created.
 
+    # Optional read-only dashboard. Started in a background
+    # thread; the MCP transport below is untouched. Never
+    # started unless explicitly requested, and never without
+    # a token (fail closed).
+    dashboard_server = None
+
+    if args.dashboard:
+        from dashboard.server import (
+            DashboardConfig,
+            start_dashboard,
+        )
+
+        dashboard_config = DashboardConfig(
+            enabled=True,
+            port=args.dashboard_port,
+            token=args.dashboard_token or "",
+            allow_lan=args.dashboard_allow_lan,
+        )
+        try:
+            dashboard_config.validate()
+        except ValueError as exc:
+            parser.error(str(exc))
+        dashboard_server, _dashboard_thread = (
+            start_dashboard(dashboard_config)
+        )
+
     try:
         mcp.run(
             transport="streamable-http",
             port=args.port,
         )
     finally:
+        if dashboard_server is not None:
+            from dashboard.server import stop_dashboard
+
+            stop_dashboard(dashboard_server)
+
         close_all_sessions()

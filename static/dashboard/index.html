@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal MCP dashboard (read-only)</title>
+<link rel="stylesheet" href="/vendor/xterm/xterm.css">
+<link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>Terminal MCP dashboard</h1>
+  <span class="badge" id="mode-badge">read-only</span>
+  <form id="auth-form" autocomplete="off">
+    <label for="token-input">Token</label>
+    <input id="token-input" type="password" name="token"
+           placeholder="dashboard token" required>
+    <button type="submit" id="connect-btn">Connect</button>
+    <button type="button" id="disconnect-btn" hidden>Forget</button>
+  </form>
+  <span id="conn-status" role="status">disconnected</span>
+</header>
+
+<main class="layout">
+  <section class="sessions" aria-label="Sessions">
+    <h2>Sessions</h2>
+    <p class="hint" id="sessions-hint">Connect to list sessions.</p>
+    <ul id="session-list"></ul>
+  </section>
+  <section class="views" aria-label="Terminal views">
+    <h2>Terminal views</h2>
+    <p class="hint">Open any session to watch it. Views are
+    independent: each keeps its own replay cursor, scrollback,
+    and reconnection. Viewing never affects the session.</p>
+    <div id="view-grid"></div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span>Read-only viewer: no input is ever sent; gaps mean
+  retention loss, not missed wakeups. Request a redraw
+  (Ctrl-L in the session owner) after a gap.</span>
+</footer>
+
+<script src="/vendor/xterm/xterm.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>
