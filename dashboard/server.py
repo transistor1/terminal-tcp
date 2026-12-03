@@ -78,6 +78,8 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
+from .install_assets import KNOWN_SHA256
+
 logger = logging.getLogger("terminal_mcp.dashboard")
 
 DASHBOARD_DEFAULT_PORT = 9002
@@ -127,12 +129,17 @@ def _repo_root() -> Path:
 
 
 def vendor_assets_available(static_dir: Path | None = None) -> bool:
-    """True when pinned local xterm.js assets are installed."""
+    """True only when both installed browser assets match pins."""
     root = Path(static_dir) if static_dir else _repo_root()
     vend = root / "static" / "vendor" / "xterm"
-    return all(
-        (vend / name).is_file() for name in _VENDOR_FILES
-    )
+    try:
+        return all(
+            hashlib.sha256((vend / name).read_bytes()).hexdigest()
+            == KNOWN_SHA256[name]
+            for name in _VENDOR_FILES
+        )
+    except OSError:
+        return False
 
 
 def _local_host_identities() -> set[str]:
@@ -626,13 +633,41 @@ class DashboardApp:
         content_type = _VENDOR_FILES.get(name)
         if content_type is None:
             return self._json(404, {"error": "not_found"})
-        return self._file(
+        path = (
             self._static_root()
             / "static"
             / "vendor"
             / "xterm"
-            / name,
-            content_type,
+            / name
+        )
+        try:
+            # Hash and return the same in-memory bytes, avoiding a
+            # check-then-reopen race and rejecting post-startup edits.
+            body = path.read_bytes()
+        except OSError:
+            return self._json(
+                503,
+                {
+                    "error": "asset_missing",
+                    "detail": (
+                        f"{name} is missing; run "
+                        "python -m dashboard.install_assets"
+                    ),
+                },
+            )
+        if hashlib.sha256(body).hexdigest() != KNOWN_SHA256[name]:
+            return self._json(
+                503,
+                {
+                    "error": "asset_integrity_error",
+                    "detail": (
+                        f"{name} failed pinned SHA-256 "
+                        "verification"
+                    ),
+                },
+            )
+        return DashboardResponse(
+            status=200, content_type=content_type, body=body
         )
 
     # -- API ------------------------------------------------

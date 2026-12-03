@@ -693,17 +693,27 @@ class DashboardCase(unittest.TestCase):
         vend = os.path.join(root, "static", "vendor", "xterm")
         os.makedirs(dash, exist_ok=True)
         os.makedirs(vend, exist_ok=True)
+        js_body = b"/* verified xterm fixture */"
+        css_body = b"/* verified xterm css fixture */"
         files = {
             os.path.join(dash, "index.html"): b"<html>dash</html>",
             os.path.join(dash, "app.js"): b"/* app */",
             os.path.join(dash, "styles.css"): b"/* css */",
-            os.path.join(vend, "xterm.js"): b"/* xterm */",
-            os.path.join(vend, "xterm.css"): b"/* xterm css */",
+            os.path.join(vend, "xterm.js"): js_body,
+            os.path.join(vend, "xterm.css"): css_body,
         }
         for path, body in files.items():
             with open(path, "wb") as handle:
                 handle.write(body)
-        return files
+        from dashboard import server as dashboard_server
+
+        fixture_pins = {
+            "xterm.js": hashlib.sha256(js_body).hexdigest(),
+            "xterm.css": hashlib.sha256(css_body).hexdigest(),
+        }
+        return files, mock.patch.object(
+            dashboard_server, "KNOWN_SHA256", fixture_pins
+        )
 
     def test_browser_bootstrap_public_then_authed_api(self):
         # Simulates the initial browser load: navigation +
@@ -714,7 +724,9 @@ class DashboardCase(unittest.TestCase):
         stub._append_replay("secret-terminal-bytes")
         self.register(stub)
         with tempfile.TemporaryDirectory() as tmp:
-            self._stage_static(tmp)
+            _files, pin_patch = self._stage_static(tmp)
+            pin_patch.start()
+            self.addCleanup(pin_patch.stop)
             app = DashboardApp(
                 DashboardConfig(
                     enabled=True,
@@ -758,9 +770,51 @@ class DashboardCase(unittest.TestCase):
                 "bootstrap-secret-name",
             )
 
+    def test_vendor_bytes_are_checked_on_every_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files, pin_patch = self._stage_static(tmp)
+            pin_patch.start()
+            self.addCleanup(pin_patch.stop)
+            app = DashboardApp(
+                DashboardConfig(
+                    enabled=True, port=0, token=TOKEN,
+                    static_dir=tmp,
+                )
+            )
+            original = files[
+                os.path.join(
+                    tmp, "static", "vendor", "xterm", "xterm.js"
+                )
+            ]
+            result = self.request(
+                "GET", "/vendor/xterm/xterm.js",
+                token=None, app=app,
+            )
+            self.assertEqual(result.status, 200)
+            self.assertEqual(result.body, original)
+            Path(
+                os.path.join(
+                    tmp, "static", "vendor", "xterm", "xterm.js"
+                )
+            ).write_bytes(original + b"tampered")
+            result = self.request(
+                "GET", "/vendor/xterm/xterm.js",
+                token=None, app=app,
+            )
+            self.assertEqual(result.status, 503)
+            self.assertEqual(
+                json.loads(result.body)["error"],
+                "asset_integrity_error",
+            )
+            api, data = self.get_json("/api/server", app=app)
+            self.assertEqual(api.status, 200)
+            self.assertFalse(data["assets_ok"])
+
     def test_public_routes_still_host_and_origin_checked(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self._stage_static(tmp)
+            _files, pin_patch = self._stage_static(tmp)
+            pin_patch.start()
+            self.addCleanup(pin_patch.stop)
             app = DashboardApp(
                 DashboardConfig(
                     enabled=True,
@@ -1218,6 +1272,18 @@ class InstallAssetsCase(unittest.TestCase):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(blob)
         return blobs
+
+    def test_real_upstream_pins_are_recorded(self):
+        from dashboard import install_assets
+
+        self.assertEqual(
+            install_assets.KNOWN_SHA256,
+            {
+                "xterm.js": "1f991ac3b4b283ebf96e60ae23a00a52765dd3a2e46fa6fdda9f1aab032f7495",
+                "xterm.css": "ba8e6985669488981ccf40c0cefe3aba80722cb6c92de7ad628b0bd717faf2b6",
+                "LICENSE": "b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd",
+            },
+        )
 
     def test_install_refuses_unpinned_before_network(self):
         from dashboard import install_assets

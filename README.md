@@ -50,7 +50,12 @@ python3 -m dashboard.install_assets --check   # offline check
 Pinned: `@xterm/xterm@5.5.0` (MIT, see
 `static/vendor/ATTRIBUTION.md`). Downloads are verified
 against pinned SHA-256 hashes before an atomic install
-(see `dashboard/install_assets.py`); without these files
+(see `dashboard/install_assets.py`). The pins were
+cross-checked against the published npm tarball SHA-512
+integrity and matching jsDelivr asset bytes. Each vendor
+response rechecks and serves the same verified bytes, so a
+missing or modified file fails closed with HTTP 503.
+Without valid files
 `/` returns HTTP 503 with install instructions while
 `/api/...` keeps working.
 

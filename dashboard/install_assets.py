@@ -48,22 +48,15 @@ XTERM_FILES = {
     "LICENSE": ("LICENSE", b"MIT"),
 }
 
-# Pinned SHA-256 (hex) of the exact upstream bytes for
-# XTERM_VERSION above, keyed by LOCAL file name.
-#
-# BLOCKER (offline task environment): these pins are not
-# yet filled because obtaining trustworthy values requires
-# network access to the upstream release (plus out-of-band
-# cross-checking), which this environment forbids. Do NOT
-# invent checksums: install() refuses every download while
-# a pin is missing, unless --allow-unpinned is passed for
-# an explicit maintainer bootstrap (record the resulting
-# digests from at least two independent fetches, verify
-# them out-of-band, then hard-code them here).
+# SHA-256 pins for the published @xterm/xterm 5.5.0 assets.
+# Provenance: coordinator independently verified the npm
+# tarball's published SHA-512 integrity and byte-for-byte
+# matching jsDelivr fetches. The tarball integrity is
+# sha512-hqJHYaQb5OptNunnyAnkHyM8aCjZ1MEIDTQu1iIbbTD/xops91NB5yq1ZK/dC2JDbVWtF23zUtl9JE2NqwT87A==.
 KNOWN_SHA256: dict[str, str] = {
-    # "xterm.js": "<64 lowercase hex>",
-    # "xterm.css": "<64 lowercase hex>",
-    # "LICENSE": "<64 lowercase hex>",
+    "xterm.js": "1f991ac3b4b283ebf96e60ae23a00a52765dd3a2e46fa6fdda9f1aab032f7495",
+    "xterm.css": "ba8e6985669488981ccf40c0cefe3aba80722cb6c92de7ad628b0bd717faf2b6",
+    "LICENSE": "b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd",
 }
 
 TIMEOUT_SECONDS = 60
