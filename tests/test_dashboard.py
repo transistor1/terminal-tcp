@@ -8,23 +8,32 @@ path the HTTP adapter serves. One optional live-socket test
 verifies real HTTP wiring where binding is permitted and
 skips otherwise.
 
-Covers: opt-in/token gating, Host/Origin/method guards,
-opaque cursor pagination (int and string), replay gaps,
-reconnect resume, invalid cursors, incarnation mismatch on
-name reuse, concurrent independent viewers, read-only
+Covers: opt-in/token gating, public UI vs authed API,
+Host/Origin (scheme/host/port) guards, method guards,
+incarnation-required resume, opaque cursor pagination (int
+and string), replay gaps, reconnect resume, invalid
+cursors, incarnation mismatch on name reuse,
+incarnation-keyed health, concurrent independent viewers,
+concurrent list health, injected registries, read-only
 guarantees (consuming MCP buffer untouched), health
 throttling, args redaction, no-descendants=unknown,
-Windows-unsupported observation, and missing-asset failure.
+Windows-unsupported observation, fixed client geometry,
+pinned asset install, and missing-asset failure.
 """
 
+import hashlib
 import json
 import os
 import queue
+import re
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from collections import deque
+from pathlib import Path
+from unittest import mock
 from urllib.parse import quote
 
 sys.path.insert(
@@ -36,8 +45,12 @@ sys.path.insert(
 
 import terminal_mcp
 from dashboard.server import (
+    DASHBOARD_MAX_CONCURRENT_REQUESTS,
+    DASHBOARD_SOCKET_TIMEOUT,
     DashboardApp,
     DashboardConfig,
+    DashboardHandler,
+    DashboardSessionSource,
     start_dashboard,
     stop_dashboard,
 )
@@ -354,10 +367,12 @@ class DashboardCase(unittest.TestCase):
         )
         cursor = first["replay"]["next_cursor"]
 
-        # Caught up: empty, no gap.
+        # Caught up: empty, no gap. Resume carries the
+        # incarnation (required for nonzero cursors).
         _, caught = self.get_json(
             f"/api/sessions/replay-int/replay"
-            f"?cursor={quote(str(cursor))}",
+            f"?cursor={quote(str(cursor))}"
+            f"&incarnation={stub.incarnation}",
         )
         self.assertEqual(caught["replay"]["segments"], [])
         self.assertFalse(caught["replay"]["gap"])
@@ -390,7 +405,8 @@ class DashboardCase(unittest.TestCase):
         while True:
             _, data = self.get_json(
                 f"/api/sessions/replay-str/replay"
-                f"?cursor={quote(cursor)}&max_chars=30",
+                f"?cursor={quote(cursor)}&max_chars=30"
+                f"&incarnation={stub.incarnation}",
             )
             pages += 1
             replay = data["replay"]
@@ -453,7 +469,8 @@ class DashboardCase(unittest.TestCase):
         stub._append_replay("only")
         self.register(stub)
         _, data = self.get_json(
-            "/api/sessions/replay-future/replay?cursor=99999",
+            "/api/sessions/replay-future/replay"
+            f"?cursor=99999&incarnation={stub.incarnation}",
         )
         self.assertFalse(data["cursor_reset"])
         self.assertEqual(
@@ -557,6 +574,8 @@ class DashboardCase(unittest.TestCase):
         errors: list = []
         results: dict = {}
 
+        incarnation = stub.incarnation
+
         def viewer(index: int):
             try:
                 collected = ""
@@ -565,7 +584,8 @@ class DashboardCase(unittest.TestCase):
                     _r, data = self.get_json(
                         f"/api/sessions/shared-view/replay"
                         f"?cursor={quote(cursor)}"
-                        f"&max_chars=37",
+                        f"&max_chars=37"
+                        f"&incarnation={incarnation}",
                     )
                     replay = data["replay"]
                     collected += "".join(
@@ -666,6 +686,408 @@ class DashboardCase(unittest.TestCase):
         )
         self.assertTrue(data["read_only"])
 
+    # -- public UI vs authed API -------------------------
+
+    def _stage_static(self, root):
+        dash = os.path.join(root, "static", "dashboard")
+        vend = os.path.join(root, "static", "vendor", "xterm")
+        os.makedirs(dash, exist_ok=True)
+        os.makedirs(vend, exist_ok=True)
+        files = {
+            os.path.join(dash, "index.html"): b"<html>dash</html>",
+            os.path.join(dash, "app.js"): b"/* app */",
+            os.path.join(dash, "styles.css"): b"/* css */",
+            os.path.join(vend, "xterm.js"): b"/* xterm */",
+            os.path.join(vend, "xterm.css"): b"/* xterm css */",
+        }
+        for path, body in files.items():
+            with open(path, "wb") as handle:
+                handle.write(body)
+        return files
+
+    def test_browser_bootstrap_public_then_authed_api(self):
+        # Simulates the initial browser load: navigation +
+        # subresources carry NO token, then the app calls
+        # the API with the token.
+        stub = make_stub("bootstrap-secret-name")
+        stub._process_observer = idle_observer
+        stub._append_replay("secret-terminal-bytes")
+        self.register(stub)
+        with tempfile.TemporaryDirectory() as tmp:
+            self._stage_static(tmp)
+            app = DashboardApp(
+                DashboardConfig(
+                    enabled=True,
+                    port=0,
+                    token=TOKEN,
+                    static_dir=tmp,
+                )
+            )
+            for path in (
+                "/",
+                "/index.html",
+                "/assets/app.js",
+                "/assets/styles.css",
+                "/vendor/xterm/xterm.js",
+                "/vendor/xterm/xterm.css",
+            ):
+                result = self.request(
+                    "GET", path, token=None, app=app
+                )
+                self.assertEqual(result.status, 200, path)
+                body = result.body.decode("utf-8")
+                self.assertNotIn("bootstrap-secret-name", body)
+                self.assertNotIn("secret-terminal-bytes", body)
+            for path in (
+                "/api/server",
+                "/api/sessions",
+                "/api/sessions/bootstrap-secret-name"
+                "/replay?cursor=0",
+                "/api/sessions/bootstrap-secret-name/health",
+            ):
+                result = self.request(
+                    "GET", path, token=None, app=app
+                )
+                self.assertEqual(result.status, 401, path)
+            result, data = self.get_json(
+                "/api/sessions", app=app
+            )
+            self.assertEqual(result.status, 200)
+            self.assertEqual(
+                data["sessions"][0]["name"],
+                "bootstrap-secret-name",
+            )
+
+    def test_public_routes_still_host_and_origin_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._stage_static(tmp)
+            app = DashboardApp(
+                DashboardConfig(
+                    enabled=True,
+                    port=0,
+                    token=TOKEN,
+                    static_dir=tmp,
+                )
+            )
+            evil_host = self.request(
+                "GET",
+                "/",
+                token=None,
+                headers={"Host": "evil.example.com"},
+                app=app,
+            )
+            self.assertEqual(evil_host.status, 403)
+            evil_origin = self.request(
+                "GET",
+                "/",
+                token=None,
+                headers={
+                    "Origin": "http://evil.example.com"
+                },
+                app=app,
+            )
+            self.assertEqual(evil_origin.status, 403)
+            missing_host = app.handle("GET", "/", {})
+            self.assertEqual(missing_host.status, 400)
+
+    def test_unknown_asset_is_not_public(self):
+        for path in (
+            "/assets/evil.js",
+            "/vendor/xterm/evil.js",
+        ):
+            unauth = self.request("GET", path, token=None)
+            self.assertEqual(unauth.status, 401, path)
+            authed = self.request("GET", path)
+            self.assertEqual(authed.status, 404, path)
+
+    def test_missing_assets_public_503_without_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = DashboardApp(
+                DashboardConfig(
+                    enabled=True,
+                    port=0,
+                    token=TOKEN,
+                    static_dir=tmp,
+                )
+            )
+            result = self.request(
+                "GET", "/", token=None, app=app
+            )
+            self.assertEqual(result.status, 503)
+            self.assertIn(
+                "dashboard.install_assets",
+                result.body.decode("utf-8"),
+            )
+            api = self.request(
+                "GET", "/api/server", token=None, app=app
+            )
+            self.assertEqual(api.status, 401)
+
+    # -- Host/Origin scheme/host/port ----------------------
+
+    def _port_app(self, port=9002):
+        return DashboardApp(
+            DashboardConfig(
+                enabled=True, port=port, token=TOKEN
+            )
+        )
+
+    def test_host_port_must_match_bound_port(self):
+        app = self._port_app()
+        ok = self.request(
+            "GET",
+            "/api/server",
+            headers={"Host": "127.0.0.1:9002"},
+            app=app,
+        )
+        self.assertEqual(ok.status, 200)
+        wrong = self.request(
+            "GET",
+            "/api/server",
+            headers={"Host": "127.0.0.1:9999"},
+            app=app,
+        )
+        self.assertEqual(wrong.status, 403)
+        malformed = self.request(
+            "GET",
+            "/api/server",
+            headers={"Host": "127.0.0.1:notaport"},
+            app=app,
+        )
+        self.assertEqual(malformed.status, 403)
+        bare_bracket = self.request(
+            "GET",
+            "/api/server",
+            headers={"Host": "[::1]:9002"},
+            app=app,
+        )
+        self.assertEqual(bare_bracket.status, 200)
+
+    def test_origin_requires_scheme_host_port_match(self):
+        app = self._port_app()
+        host = {"Host": "127.0.0.1:9002"}
+        good = dict(host)
+        good["Origin"] = "http://127.0.0.1:9002"
+        self.assertEqual(
+            self.request(
+                "GET", "/api/server", headers=good, app=app
+            ).status,
+            200,
+        )
+        for bad_origin in (
+            "http://127.0.0.1:9999",
+            "https://127.0.0.1",
+            "ftp://127.0.0.1:9002",
+            "null",
+            "http://127.0.0.1:notaport",
+            "http://evil.example.com:9002",
+        ):
+            headers = dict(host)
+            headers["Origin"] = bad_origin
+            result = self.request(
+                "GET", "/api/server", headers=headers, app=app
+            )
+            self.assertEqual(
+                result.status, 403, f"origin={bad_origin!r}"
+            )
+        bad_referer = dict(host)
+        bad_referer["Referer"] = "http://evil.example.com/"
+        self.assertEqual(
+            self.request(
+                "GET",
+                "/api/server",
+                headers=bad_referer,
+                app=app,
+            ).status,
+            403,
+        )
+        good_referer = dict(host)
+        good_referer["Referer"] = "http://127.0.0.1:9002/"
+        self.assertEqual(
+            self.request(
+                "GET",
+                "/api/server",
+                headers=good_referer,
+                app=app,
+            ).status,
+            200,
+        )
+
+    # -- LAN acknowledgement -------------------------------
+
+    def test_lan_requires_plain_http_ack(self):
+        with self.assertRaises(ValueError):
+            DashboardConfig(
+                enabled=True, token=TOKEN, allow_lan=True
+            ).validate()
+        DashboardConfig(
+            enabled=True,
+            token=TOKEN,
+            allow_lan=True,
+            allow_lan_plain_http_ack=True,
+        ).validate()
+
+    # -- incarnation-required resume -----------------------
+
+    def test_resume_without_incarnation_is_400(self):
+        stub = make_stub("resume-guard")
+        stub._process_observer = idle_observer
+        stub._append_replay("hello-resume")
+        self.register(stub)
+        fresh, _ = self.get_json(
+            "/api/sessions/resume-guard/replay?cursor=0"
+        )
+        self.assertEqual(fresh.status, 200)
+        missing, data = self.get_json(
+            "/api/sessions/resume-guard/replay?cursor=1"
+        )
+        self.assertEqual(missing.status, 400)
+        self.assertEqual(data["error"], "incarnation_required")
+        self.assertEqual(data["incarnation"], stub.incarnation)
+        wrong, _ = self.get_json(
+            "/api/sessions/resume-guard/replay"
+            "?cursor=1&incarnation=stale-incarnation",
+        )
+        self.assertEqual(wrong.status, 409)
+        ok, _ = self.get_json(
+            "/api/sessions/resume-guard/replay"
+            f"?cursor=1&incarnation={stub.incarnation}",
+        )
+        self.assertEqual(ok.status, 200)
+        mid, mid_data = self.get_json(
+            "/api/sessions/resume-guard/replay?cursor=1:1"
+        )
+        self.assertEqual(mid.status, 400)
+        self.assertEqual(
+            mid_data["error"], "incarnation_required"
+        )
+
+    # -- incarnation-keyed health ---------------------------
+
+    def test_health_cache_keyed_by_incarnation(self):
+        v1_calls = []
+        v2_calls = []
+
+        def v1_observer(pid, timeout):
+            v1_calls.append(pid)
+            return busy_observer(pid, timeout)
+
+        def v2_observer(pid, timeout):
+            v2_calls.append(pid)
+            return idle_observer(pid, timeout)
+
+        stub = make_stub("reuse-health")
+        stub._process_observer = v1_observer
+        self.register(stub)
+        _, first = self.get_json(
+            "/api/sessions/reuse-health/health"
+        )
+        self.assertEqual(first["health"], "busy")
+        self.assertFalse(first["throttled"])
+        self.assertEqual(len(v1_calls), 1)
+
+        # end_session + begin_session(same name).
+        replacement = make_stub("reuse-health")
+        replacement._process_observer = v2_observer
+        with terminal_mcp._sessions_lock:
+            terminal_mcp._sessions["reuse-health"] = replacement
+        _, second = self.get_json(
+            "/api/sessions/reuse-health/health"
+        )
+        self.assertEqual(second["health"], "unknown")
+        self.assertEqual(
+            second["evidence"], "no_descendants_observed"
+        )
+        self.assertFalse(second["throttled"])
+        self.assertEqual(len(v2_calls), 1)
+        self.assertEqual(len(v1_calls), 1)
+        for key in self.app.health_cache:
+            self.assertIsInstance(key, tuple)
+
+    # -- injected registry ---------------------------------
+
+    def test_injected_registry_source(self):
+        private: dict = {}
+        stub = make_stub("injected-only")
+        stub._process_observer = idle_observer
+        private["injected-only"] = stub
+        source = DashboardSessionSource(
+            get_session=private.get,
+            list_sessions=lambda: sorted(private.items()),
+        )
+        app = DashboardApp(
+            DashboardConfig(
+                enabled=True, port=0, token=TOKEN
+            ),
+            session_source=source,
+        )
+        result, data = self.get_json("/api/sessions", app=app)
+        self.assertEqual(result.status, 200)
+        self.assertEqual(
+            [entry["name"] for entry in data["sessions"]],
+            ["injected-only"],
+        )
+        with terminal_mcp._sessions_lock:
+            self.assertNotIn(
+                "injected-only", terminal_mcp._sessions
+            )
+        _, default_data = self.get_json("/api/sessions")
+        self.assertNotIn(
+            "injected-only",
+            [entry["name"] for entry in default_data["sessions"]],
+        )
+
+    # -- list health concurrency ----------------------------
+
+    def test_list_health_queries_run_concurrently(self):
+        import threading as thread_mod
+
+        barrier = thread_mod.Barrier(2, timeout=10)
+
+        def rendezvous(pid, timeout):
+            barrier.wait()
+            return {
+                "supported": True,
+                "method": "fake-ps",
+                "shell_pid": pid,
+                "children": [
+                    {
+                        "pid": pid + 1,
+                        "ppid": pid,
+                        "name": "sleep",
+                    }
+                ],
+                "foreground": None,
+                "foreground_note": "fake",
+                "error": None,
+            }
+
+        for name in ("conc-a", "conc-b"):
+            stub = make_stub(name)
+            stub._process_observer = rendezvous
+            self.register(stub)
+        _, data = self.get_json("/api/sessions")
+        by_name = {
+            entry["name"]: entry
+            for entry in data["sessions"]
+            if entry["name"] in ("conc-a", "conc-b")
+        }
+        # A serial list path would deadlock the barrier
+        # (timeout -> observer failure), never busy.
+        self.assertEqual(by_name["conc-a"]["health"], "busy")
+        self.assertEqual(by_name["conc-b"]["health"], "busy")
+
+    # -- HTTP bounds ----------------------------------------
+
+    def test_http_concurrency_and_timeouts_configured(self):
+        self.assertEqual(
+            DASHBOARD_MAX_CONCURRENT_REQUESTS, 32
+        )
+        self.assertGreater(DASHBOARD_SOCKET_TIMEOUT, 0)
+        self.assertEqual(
+            DashboardHandler.timeout, DASHBOARD_SOCKET_TIMEOUT
+        )
+
     # -- live HTTP wiring (optional) ------------------------
 
     def test_live_http_server_roundtrip(self):
@@ -716,6 +1138,209 @@ class DashboardCase(unittest.TestCase):
             self.assertEqual(response.status, 401)
         finally:
             stop_dashboard(server)
+
+
+class DashboardClientStaticCase(unittest.TestCase):
+    """Static guards for static/dashboard/app.js.
+
+    Live client behavior is covered by the Node harness in
+    tests/test_dashboard_integration.py where Node exists;
+    these guards pin the key invariants in pure-Python
+    runs too.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        root = os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))
+        )
+        with open(
+            os.path.join(root, "static", "dashboard", "app.js"),
+            encoding="utf-8",
+        ) as handle:
+            cls.js = handle.read()
+
+    def test_fixed_terminal_geometry(self):
+        self.assertIn("FIXED_COLS = 120", self.js)
+        self.assertIn("FIXED_ROWS = 30", self.js)
+        self.assertIn("cols: FIXED_COLS", self.js)
+        self.assertIn("rows: FIXED_ROWS", self.js)
+
+    def test_never_resizes_terminal(self):
+        self.assertNotIn("term.resize(", self.js)
+        self.assertNotIn("ResizeObserver", self.js)
+        self.assertNotIn("fitView(", self.js)
+
+    def test_watch_binds_incarnation(self):
+        self.assertIn(
+            "function openView(name, incarnation)", self.js
+        )
+        self.assertIn(
+            "incarnation: incarnation || null", self.js
+        )
+
+    def test_empty_response_updates_cursor(self):
+        start = self.js.index("if (!pending)")
+        end = self.js.index("return;", start)
+        region = self.js[start:end]
+        self.assertIn(
+            "view.cursor = replay.next_cursor", region
+        )
+
+    def test_stale_409_stops_polling(self):
+        start = self.js.index("err.status === 409")
+        end = self.js.index("return;", start)
+        region = self.js[start:end]
+        self.assertIn("view.stale = true", region)
+        self.assertNotIn("scheduleView", region)
+
+    def test_auth_failure_stops_and_resumes(self):
+        self.assertIn("view.authFailed = true", self.js)
+        self.assertIn("resumeAuthFailedViews", self.js)
+
+
+class InstallAssetsCase(unittest.TestCase):
+    """Pinned-hash verification + atomic install (offline).
+
+    Downloads are served from a local file:// upstream so
+    no network is used; pinned hashes are monkeypatched to
+    the fixture digests (or to wrong values).
+    """
+
+    def _write_upstream(self, root: Path) -> dict:
+        blobs = {
+            "lib/xterm.js": b"fake-Terminal-bytes",
+            "css/xterm.css": b"fake-.xterm-bytes",
+            "LICENSE": b"fake-MIT-bytes",
+        }
+        for remote, blob in blobs.items():
+            dest = root / remote
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(blob)
+        return blobs
+
+    def test_install_refuses_unpinned_before_network(self):
+        from dashboard import install_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(
+                    install_assets, "KNOWN_SHA256", {}
+                ),
+                mock.patch.object(
+                    install_assets,
+                    "vendor_dir",
+                    return_value=Path(tmp),
+                ),
+                mock.patch.object(
+                    install_assets,
+                    "_fetch",
+                    side_effect=AssertionError("network used"),
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    install_assets.install()
+        self.assertIn("pinned SHA-256", str(ctx.exception))
+
+    def test_pinned_roundtrip_atomic_and_verified(self):
+        from dashboard import install_assets
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            upstream = tmp / "upstream"
+            target = tmp / "target"
+            target.mkdir()
+            blobs = self._write_upstream(upstream)
+            pins = {
+                local: hashlib.sha256(
+                    blobs[remote]
+                ).hexdigest()
+                for remote, (
+                    local,
+                    _marker,
+                ) in install_assets.XTERM_FILES.items()
+            }
+            with (
+                mock.patch.object(
+                    install_assets,
+                    "XTERM_BASE_URL",
+                    "file://" + str(upstream),
+                ),
+                mock.patch.object(
+                    install_assets, "KNOWN_SHA256", dict(pins)
+                ),
+                mock.patch.object(
+                    install_assets,
+                    "vendor_dir",
+                    return_value=target,
+                ),
+            ):
+                checksums = install_assets.install()
+                self.assertEqual(checksums, pins)
+                for remote, (local, _marker) in (
+                    install_assets.XTERM_FILES.items()
+                ):
+                    self.assertEqual(
+                        (target / local).read_bytes(),
+                        blobs[remote],
+                    )
+                self.assertTrue(
+                    (target / "SHA256SUMS").is_file()
+                )
+                self.assertTrue(install_assets.check())
+
+                # Corruption is detected offline.
+                with (target / "xterm.js").open("ab") as fh:
+                    fh.write(b"tampered")
+                self.assertFalse(install_assets.check())
+
+                # A wrong pin aborts the reinstall and
+                # leaves the previous bytes untouched
+                # (verify-before-install, atomic write).
+                before = (target / "xterm.css").read_bytes()
+                bad_pins = dict(pins)
+                bad_pins["xterm.css"] = "0" * 64
+                with mock.patch.object(
+                    install_assets,
+                    "KNOWN_SHA256",
+                    bad_pins,
+                ):
+                    with self.assertRaises(RuntimeError):
+                        install_assets.install(force=True)
+                self.assertEqual(
+                    (target / "xterm.css").read_bytes(), before
+                )
+                leftovers = [
+                    name
+                    for name in os.listdir(target)
+                    if name.endswith(".tmp")
+                ]
+                self.assertEqual(leftovers, [])
+
+    def test_check_warns_when_unpinned(self):
+        from dashboard import install_assets
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            for _remote, (local, marker) in (
+                install_assets.XTERM_FILES.items()
+            ):
+                (tmp / local).write_bytes(
+                    b"prefix-" + marker + b"-suffix"
+                )
+            with (
+                mock.patch.object(
+                    install_assets,
+                    "vendor_dir",
+                    return_value=tmp,
+                ),
+                mock.patch.object(
+                    install_assets, "KNOWN_SHA256", {}
+                ),
+            ):
+                # Presence passes, but authenticity cannot
+                # be verified without pins (warning).
+                self.assertTrue(install_assets.check())
 
 
 if __name__ == "__main__":

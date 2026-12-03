@@ -3051,9 +3051,11 @@ if __name__ == "__main__":
             "TERMINAL_MCP_DASHBOARD_TOKEN"
         ),
         help=(
-            "Dashboard bearer token (or env "
-            "TERMINAL_MCP_DASHBOARD_TOKEN). Required "
-            "when --dashboard is set."
+            "Dashboard bearer token. Prefer the "
+            "TERMINAL_MCP_DASHBOARD_TOKEN env var: a token "
+            "on the command line is visible in shell "
+            "history and the process list. Required when "
+            "--dashboard is set."
         ),
     )
 
@@ -3063,7 +3065,23 @@ if __name__ == "__main__":
         help=(
             "Bind the dashboard on all interfaces for "
             "authenticated LAN use (phones/tablets). "
-            "Default binds 127.0.0.1 only. See README."
+            "Default binds 127.0.0.1 only. Direct LAN "
+            "serving is plain HTTP; prefer loopback with "
+            "an SSH tunnel or an authenticated TLS "
+            "reverse proxy. Requires "
+            "--dashboard-allow-lan-plain-http. See README."
+        ),
+    )
+
+    parser.add_argument(
+        "--dashboard-allow-lan-plain-http",
+        action="store_true",
+        help=(
+            "Explicit acknowledgement that direct LAN "
+            "dashboard serving uses insecure plain HTTP "
+            "(token and terminal output visible to the "
+            "LAN). Required with --dashboard-allow-lan. "
+            "Trusted LANs only."
         ),
     )
 
@@ -3101,21 +3119,64 @@ if __name__ == "__main__":
     if args.dashboard:
         from dashboard.server import (
             DashboardConfig,
+            DashboardSessionSource,
             start_dashboard,
         )
 
+        if any(
+            arg == "--dashboard-token"
+            or arg.startswith("--dashboard-token=")
+            for arg in sys.argv[1:]
+        ):
+            logger.warning(
+                "DASHBOARD token passed via CLI arg: it is "
+                "visible in shell history and the process "
+                "list; prefer TERMINAL_MCP_DASHBOARD_TOKEN"
+            )
+        dashboard_token = args.dashboard_token or ""
+        if args.dashboard_allow_lan and len(dashboard_token) < 16:
+            logger.warning(
+                "DASHBOARD LAN mode with a short token "
+                "(%d chars): use at least 16 random chars "
+                "on a trusted LAN only",
+                len(dashboard_token),
+            )
         dashboard_config = DashboardConfig(
             enabled=True,
             port=args.dashboard_port,
-            token=args.dashboard_token or "",
+            token=dashboard_token,
             allow_lan=args.dashboard_allow_lan,
+            allow_lan_plain_http_ack=(
+                args.dashboard_allow_lan_plain_http
+            ),
         )
         try:
             dashboard_config.validate()
         except ValueError as exc:
             parser.error(str(exc))
+        # Inject THIS process's live registry. This file
+        # runs as __main__, so a bare `import terminal_mcp`
+        # inside the dashboard would create a second module
+        # instance with a separate EMPTY registry; the
+        # dashboard must read the sessions created here.
+        def _cli_get_session(name):
+            with _sessions_lock:
+                return _sessions.get(name)
+
+        def _cli_list_sessions():
+            with _sessions_lock:
+                items = list(_sessions.items())
+            items.sort(key=lambda kv: kv[0])
+            return items
+
         dashboard_server, _dashboard_thread = (
-            start_dashboard(dashboard_config)
+            start_dashboard(
+                dashboard_config,
+                session_source=DashboardSessionSource(
+                    get_session=_cli_get_session,
+                    list_sessions=_cli_list_sessions,
+                ),
+            )
         )
 
     try:

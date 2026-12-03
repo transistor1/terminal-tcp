@@ -117,7 +117,15 @@ button:hover { border-color: var(--accent); }
 .gap-banner.show, .info-banner.show { display: block; }
 .gap-banner { background: #3d2c10; color: #f0c46c; }
 .info-banner { background: #10283d; color: #8fc3ff; }
-.term { height: 24em; padding: 0.3em; }
+/* Fixed PTY geometry is never resized from here (that
+   would reinterpret emulation); the terminal scrolls inside
+   this box when it exceeds the visible area. */
+.term {
+  height: 24em;
+  padding: 0.3em;
+  overflow: auto;
+  max-width: 100%;
+}
 .term .xterm { height: 100%; }
 .footer {
   padding: 0.7em 1em;

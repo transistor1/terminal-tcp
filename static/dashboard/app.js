@@ -8,6 +8,16 @@
  *   sequences or keypresses (disableStdin is set as well).
  * - The token lives in sessionStorage (per-tab) and is sent
  *   only to this same origin via fetch.
+ * - Each view binds the session incarnation chosen from the
+ *   list at Watch time and sends it on every poll, so a
+ *   reused name can never mix two streams.
+ *
+ * Emulation rule: the terminal keeps the server's FIXED PTY
+ * dimensions (cols/rows below must match TERMINAL_COLS /
+ * TERMINAL_ROWS in terminal_mcp.py). Client-side fitting
+ * would reinterpret cursor addressing and alternate-screen
+ * layout, so term.resize is NEVER called; sizing and
+ * scrolling are CSS-only (see styles.css .term).
  */
 (function () {
   "use strict";
@@ -15,6 +25,10 @@
   var POLL_MS = 800;
   var LIST_MS = 5000;
   var BACKOFF_MAX_MS = 10000;
+
+  // Fixed actual PTY dimensions (see terminal_mcp.py).
+  var FIXED_COLS = 120;
+  var FIXED_ROWS = 30;
 
   var token = sessionStorage.getItem("mcp-dashboard-token") || "";
   var views = new Map(); // name -> view state
@@ -93,9 +107,12 @@
             views.has(s.name) ? "Watching" : "Watch"
           );
           btn.disabled = views.has(s.name);
-          btn.addEventListener("click", function () {
-            openView(s.name);
-          });
+          // Bind the incarnation selected from THIS list
+          // snapshot, so the first poll already proves
+          // which session object the view attaches to.
+          btn.addEventListener("click", (function (name, inc) {
+            return function () { openView(name, inc); };
+          })(s.name, s.incarnation));
           li.appendChild(btn);
           sessionList.appendChild(li);
         });
@@ -117,43 +134,6 @@
 
   /* ---------- terminal views ---------- */
 
-  function measureCell(term) {
-    // Dependency-free fit: measure one cell with a probe.
-    try {
-      var core = term._core;
-      var dims = core._renderService.dimensions;
-      if (dims && dims.css && dims.css.cell &&
-          dims.css.cell.width && dims.css.cell.height) {
-        return {
-          w: dims.css.cell.width,
-          h: dims.css.cell.height,
-        };
-      }
-    } catch (e) { /* fall through to probe */ }
-    var probe = el("span", null, "MMMMMMMMMM");
-    probe.style.cssText =
-      "position:absolute;visibility:hidden;font:" +
-      "13px Menlo,Consolas,monospace;white-space:pre";
-    document.body.appendChild(probe);
-    var w = probe.offsetWidth / 10 || 7.8;
-    var h = probe.offsetHeight || 16;
-    document.body.removeChild(probe);
-    return { w: w, h: h };
-  }
-
-  function fitView(view) {
-    var rect = view.termEl.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
-    var cell = measureCell(view.term);
-    var cols = Math.max(
-      20, Math.floor((rect.width - 8) / cell.w));
-    var rows = Math.max(
-      5, Math.floor((rect.height - 8) / cell.h));
-    try {
-      view.term.resize(cols, rows);
-    } catch (e) { /* terminal disposed */ }
-  }
-
   function showGap(view, text) {
     view.gapBanner.textContent = text;
     view.gapBanner.classList.toggle("show", !!text);
@@ -164,7 +144,7 @@
     view.infoBanner.classList.toggle("show", !!text);
   }
 
-  function openView(name) {
+  function openView(name, incarnation) {
     if (views.has(name)) return;
     var box = el("div", "view");
     var header = el("div", "view-header");
@@ -185,6 +165,8 @@
     var term;
     try {
       term = new Terminal({
+        cols: FIXED_COLS, // fixed actual PTY size; never resized
+        rows: FIXED_ROWS, // (client fitting would reinterpret emulation)
         disableStdin: true, // read-only: never transmit input
         scrollback: 5000,
         fontSize: 13,
@@ -199,6 +181,7 @@
     // NOTE: no onData handler is attached anywhere, and no
     // web-links/clipboard addons are loaded, so escape
     // sequences can never trigger transmission or clicks.
+    // NOTE: term.resize is never called (see header).
     term.open(termEl);
 
     var view = {
@@ -208,22 +191,17 @@
       gapBanner: gapBanner,
       infoBanner: infoBanner,
       cursor: 0,
-      incarnation: null,
+      incarnation: incarnation || null,
       backoff: POLL_MS,
       timer: null,
       alive: true,
+      stale: false,
+      authFailed: false,
     };
     views.set(name, view);
     closeBtn.addEventListener("click", function () {
       closeView(name);
     });
-    if (window.ResizeObserver) {
-      view.ro = new ResizeObserver(function () {
-        fitView(view);
-      });
-      view.ro.observe(termEl);
-    }
-    fitView(view);
     pollView(view);
     refreshSessions();
   }
@@ -233,7 +211,6 @@
     if (!view) return;
     view.alive = false;
     if (view.timer) clearTimeout(view.timer);
-    if (view.ro) view.ro.disconnect();
     try { view.term.dispose(); } catch (e) { /* gone */ }
     viewGrid.removeChild(view.termEl.parentNode);
     views.delete(name);
@@ -241,7 +218,7 @@
   }
 
   function scheduleView(view, immediate) {
-    if (!view.alive) return;
+    if (!view.alive || view.stale || view.authFailed) return;
     if (view.timer) clearTimeout(view.timer);
     view.timer = setTimeout(
       function () { pollView(view); },
@@ -250,7 +227,8 @@
   }
 
   function pollView(view) {
-    if (!view.alive || !token) return;
+    if (!view.alive || view.stale || view.authFailed) return;
+    if (!token) return;
     var url =
       "/api/sessions/" + encodeURIComponent(view.name) +
       "/replay?cursor=" + encodeURIComponent(String(view.cursor)) +
@@ -262,7 +240,6 @@
         view.backoff = POLL_MS;
         if (!view.incarnation) {
           view.incarnation = data.incarnation;
-          fitView(view);
         }
         if (data.cursor_reset) {
           showInfo(
@@ -288,6 +265,10 @@
         });
         var pending = writes.length;
         if (!pending) {
+          // Caught up (or clamped, e.g. a future cursor):
+          // the server's next_cursor may differ from ours,
+          // so adopt it even with no segments.
+          view.cursor = replay.next_cursor;
           scheduleView(view, false);
           return;
         }
@@ -305,17 +286,25 @@
       .catch(function (err) {
         if (err && err.status === 409 &&
             err.body && err.body.incarnation) {
-          // Name reused: stop this stream, never mix.
+          // Name reused: STOP this stream, never mix and
+          // never re-poll the stale incarnation. The user
+          // closes and re-watches to attach anew.
+          // 409: stop polling (do not reschedule).
+          view.stale = true;
+          if (view.timer) clearTimeout(view.timer);
           showGap(
             view,
             "Session was replaced (new incarnation). " +
               "Close and re-watch to attach to the new one; " +
               "old output is preserved above."
           );
-          scheduleView(view, false);
           return;
         }
         if (err && err.code === "auth") {
+          // Unauthorized: stop polling (no hammering with
+          // a bad token); the view resumes on reconnect.
+          view.authFailed = true;
+          if (view.timer) clearTimeout(view.timer);
           showInfo(view, "unauthorized: check token");
           return;
         }
@@ -329,6 +318,17 @@
       });
   }
 
+  function resumeAuthFailedViews() {
+    views.forEach(function (view) {
+      if (view.authFailed && view.alive && !view.stale) {
+        view.authFailed = false;
+        view.backoff = POLL_MS;
+        showInfo(view, "");
+        pollView(view);
+      }
+    });
+  }
+
   /* ---------- auth ---------- */
 
   authForm.addEventListener("submit", function (ev) {
@@ -339,6 +339,7 @@
     tokenInput.value = "";
     disconnectBtn.hidden = false;
     refreshSessions();
+    resumeAuthFailedViews();
   });
   disconnectBtn.addEventListener("click", function () {
     token = "";
@@ -354,8 +355,5 @@
     disconnectBtn.hidden = false;
     refreshSessions();
   }
-  window.addEventListener("resize", function () {
-    views.forEach(fitView);
-  });
   setInterval(refreshSessions, LIST_MS);
 })();

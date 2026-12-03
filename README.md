@@ -48,26 +48,31 @@ python3 -m dashboard.install_assets --check   # offline check
 ```
 
 Pinned: `@xterm/xterm@5.5.0` (MIT, see
-`static/vendor/ATTRIBUTION.md`). Without these files `/`
-returns HTTP 503 with install instructions while `/api/...`
-keeps working.
+`static/vendor/ATTRIBUTION.md`). Downloads are verified
+against pinned SHA-256 hashes before an atomic install
+(see `dashboard/install_assets.py`); without these files
+`/` returns HTTP 503 with install instructions while
+`/api/...` keeps working.
 
 ## Launch
 
-Dashboard and token (localhost only):
-
-```sh
-.venv/bin/python terminal_mcp.py -vv --log-file terminal.log \
-  --dashboard --dashboard-token "$(openssl rand -hex 32)"
-```
-
-Then open `http://127.0.0.1:9002/` and paste the token.
-The token may also come from the environment:
+Dashboard and token (localhost only). Generate the token
+into the environment first so you can actually paste it
+into the page (a token generated inline in the start
+command is never shown to you, and a token on the command
+line is visible in shell history and `ps`):
 
 ```sh
 export TERMINAL_MCP_DASHBOARD_TOKEN="$(openssl rand -hex 32)"
-.venv/bin/python terminal_mcp.py --dashboard
+echo "$TERMINAL_MCP_DASHBOARD_TOKEN"   # paste this into the page
+.venv/bin/python terminal_mcp.py -vv --log-file terminal.log \
+  --dashboard
 ```
+
+Then open `http://127.0.0.1:9002/`. The page and its
+static assets load without a token; every `/api/...`
+request needs `Authorization: Bearer <token>`, which the
+page attaches after you paste the token once per tab.
 
 ### Separate test instance (does not touch production)
 
@@ -76,39 +81,72 @@ its own log file. Sessions live in process memory, so the
 test instance starts empty and cannot affect live sessions:
 
 ```sh
-.venv/bin/python terminal_mcp.py -vv --log-file /tmp/test-terminal.log \
-  --port 9011 --dashboard --dashboard-port 9012 \
-  --dashboard-token test-token-only
+TERMINAL_MCP_DASHBOARD_TOKEN=test-token-only \
+  .venv/bin/python terminal_mcp.py -vv --log-file /tmp/test-terminal.log \
+  --port 9011 --dashboard --dashboard-port 9012
 ```
 
 Then open `http://127.0.0.1:9012/`. Stop it with Ctrl-C;
 nothing is deployed and no service is restarted.
 
-### Mac / iPhone / iPad on the same LAN
+### Reaching the dashboard from other devices
 
-1. Start the server with authenticated LAN binding (still
-   token-required, still Host/Origin-checked):
-   ```sh
-   .venv/bin/python terminal_mcp.py \
-     --dashboard --dashboard-allow-lan \
-     --dashboard-token "$(openssl rand -hex 32)"
-   ```
-2. Find the Mac's LAN IP, e.g. `ipconfig getifaddr en0`
+Preferred: keep the dashboard on loopback and tunnel to
+it, so the token and terminal output never cross the LAN
+in the clear:
+
+```sh
+# On the viewer machine (or the Mac itself for a phone
+# that can SSH): forward the dashboard port.
+ssh -N -L 9002:127.0.0.1:9002 mac-host
+# Then open http://127.0.0.1:9002/ locally.
+```
+
+An authenticated TLS reverse proxy in front of the
+loopback dashboard is the other supported option. Direct
+LAN binding is retained for trusted home LANs only and
+requires TWO explicit flags (binding + insecure-HTTP
+acknowledgement) plus a strong token:
+
+```sh
+export TERMINAL_MCP_DASHBOARD_TOKEN="$(openssl rand -hex 32)"
+echo "$TERMINAL_MCP_DASHBOARD_TOKEN"   # paste this on the device
+.venv/bin/python terminal_mcp.py \
+  --dashboard --dashboard-allow-lan \
+  --dashboard-allow-lan-plain-http
+```
+
+1. Find the Mac's LAN IP, e.g. `ipconfig getifaddr en0`
    (say `192.168.1.20`).
-3. On the iPhone/iPad (same Wi-Fi), open
+2. On the iPhone/iPad (same Wi-Fi), open
    `http://192.168.1.20:9002/` and paste the token.
-4. The layout is responsive; each view keeps polling with
+3. The layout is responsive; each view keeps polling with
    its own cursor and reconnects after sleep/network drops.
 
-LAN threat notes: traffic is plain HTTP on your LAN —
-anyone on the network can sniff the token and terminal
-output, so use a trusted home LAN only. The Host allowlist
+LAN threat notes and limitations: direct-LAN traffic is
+plain HTTP — anyone on the network can sniff the token and
+terminal output, so use a trusted home LAN only, with a
+long random token (16+ characters). The Host allowlist
 covers the Mac's own hostname/IPs plus loopback, and
-cross-origin `Origin`/`Referer` requests are rejected; no
-CORS headers are ever emitted. There is no HTTPS mode yet
-(see Limitations).
+cross-origin `Origin`/`Referer` requests are rejected on
+full scheme/hostname/effective-port; no CORS headers are
+ever emitted. There is no HTTPS mode yet (see Limitations);
+without it there is no protection against an on-path
+attacker even on a "trusted" LAN.
 
-## API (all GET, all require `Authorization: Bearer <token>`)
+## UI and API (all GET)
+
+The inert page and its allowlisted static assets load
+without a token (a browser cannot attach `Authorization`
+before the app runs); they are Host- and same-origin-
+checked and carry no session data:
+
+- `GET /`, `GET /index.html` — the dashboard page.
+- `GET /assets/app.js`, `GET /assets/styles.css`.
+- `GET /vendor/xterm/xterm.js`, `GET /vendor/xterm/xterm.css`.
+
+Every `/api/...` route requires
+`Authorization: Bearer <token>` (fail closed):
 
 - `GET /api/server` — service info, `assets_ok`, `read_only`.
 - `GET /api/sessions` — one entry per session: name,
@@ -116,19 +154,22 @@ CORS headers are ever emitted. There is no HTTPS mode yet
   state, replay head/first seq and dropped counts.
 - `GET /api/sessions/{name}/replay?cursor=0&incarnation=…&max_chars=…&max_segments=…`
   — raw replay segments with `next_cursor`, `gap`,
-  `has_more`, `cursor_reset`. Stale `incarnation` → 409.
-  `gap` means retention loss (show a banner, ask for
-  redraw); `has_more` means pagination remainder, not loss.
+  `has_more`, `cursor_reset`. A resumed nonzero `cursor`
+  without `incarnation` → 400 (`incarnation_required`);
+  stale `incarnation` → 409. `gap` means retention loss
+  (show a banner, ask for redraw); `has_more` means
+  pagination remainder, not loss.
 - `GET /api/sessions/{name}/health?include_processes=1` —
   evidence-based health; OS queries are throttled per
-  session (`"throttled": true` serves the cached payload).
-  Process args are never returned.
+  session incarnation (`"throttled": true` serves the
+  cached payload). Process args are never returned.
 
-Security properties: token on every request (fail closed);
-Host allowlist against DNS rebinding; same-origin
-Origin/Referer enforcement; GET/HEAD only; full process
-args never returned; terminal contents, tokens, and query
-strings never logged.
+Security properties: token on every API request (fail
+closed); Host allowlist against DNS rebinding (hostname +
+bound-port match); full scheme/hostname/effective-port
+same-origin Origin/Referer enforcement; GET/HEAD only;
+full process args never returned; terminal contents,
+tokens, and query strings never logged.
 
 ## Tests
 
@@ -139,29 +180,43 @@ The trusted venv has no pytest; the suite is `unittest`-based:
   -m unittest discover -s tests
 ```
 
-`tests/test_dashboard.py` covers auth/Host/Origin/method
-guards, int and `"seq:offset"` cursors, lossless pagination,
-gaps, reconnect resume, invalid cursors, name-reuse 409s,
-8 concurrent independent viewers, read-only guarantees
-(consuming buffer untouched, ExplodingPTY), health
-throttling, args redaction, `no_descendants_observed`,
-Windows-unsupported, and missing-asset 503s. All dashboard
-logic is exercised socket-free through `DashboardApp`;
-one live-HTTP test runs where binding is permitted.
+`tests/test_dashboard.py` covers public UI/assets vs
+authed-API guards, Host/Origin (scheme/host/port) checks,
+method guards, incarnation-required resume, int and
+`"seq:offset"` cursors, lossless pagination, gaps,
+reconnect resume, invalid cursors, name-reuse 409s and
+incarnation-keyed health, 8 concurrent independent
+viewers, concurrent list health, injected registries,
+read-only guarantees (consuming buffer untouched,
+ExplodingPTY), health throttling, args redaction,
+`no_descendants_observed`, Windows-unsupported,
+fixed client terminal geometry, and missing-asset 503s.
+All dashboard logic is exercised socket-free through
+`DashboardApp`; `tests/test_dashboard_integration.py`
+runs the real CLI entry as `__main__` with a created
+session, a live-HTTP browser bootstrap (unauthenticated
+page + subresources, then token API), request-concurrency
+smoke, and a Node-driven client-behavior harness (each
+live test skips where binding/Node is unavailable).
 
 ## Limitations / deferred
 
 - xterm.js assets require one networked install
-  (`python -m dashboard.install_assets`); until then `/`
-  is a 503 page (API unaffected).
-- No HTTPS/TLS mode: LAN use is trusted-LAN-only.
+  (`python -m dashboard.install_assets`, pinned-hash
+  verified); until then `/` is a 503 page (API unaffected).
+- No HTTPS/TLS mode: direct LAN use is trusted-LAN-only
+  with explicit acknowledgement; prefer an SSH tunnel or
+  TLS reverse proxy.
 - Polling only (no WebSocket push); ~800 ms default cadence.
 - Replay is a bounded raw ANSI stream, not an emulator
   snapshot: late joiners after a gap may misrender
-  full-screen apps until redraw (banner shown).
+  full-screen apps until redraw (banner shown). Viewers
+  use the fixed PTY geometry (120x30); oversized output
+  scrolls via CSS.
 - No close/pin/GC actions (separate phase); dashboard is
   view-only.
 - Process observation on Windows is unsupported
   (`observation_unsupported`, health `unknown`).
-- `ThreadingHTTPServer` spawns one thread per connection;
-  fine for a local dashboard, not hardened for many clients.
+- The HTTP server bounds concurrent connections (32) with
+  socket timeouts; it is sized for a local dashboard, not
+  for many clients.

@@ -27,3 +27,9 @@ Without these files the dashboard root (`/`) returns HTTP
 (`/api/...`) keeps working. See
 [ATTRIBUTION.md](ATTRIBUTION.md) for version, source URLs,
 and license.
+
+Integrity: the installer verifies every download against
+pinned SHA-256 hashes (`KNOWN_SHA256` in
+`dashboard/install_assets.py`) before installing it
+atomically; `SHA256SUMS` here is informational only and is
+never trusted as a verification source.

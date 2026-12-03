@@ -16,6 +16,7 @@ from .server import (
     DASHBOARD_DEFAULT_PORT,
     DashboardConfig,
     DashboardServer,
+    DashboardSessionSource,
     start_dashboard,
     stop_dashboard,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "DASHBOARD_DEFAULT_PORT",
     "DashboardConfig",
     "DashboardServer",
+    "DashboardSessionSource",
     "start_dashboard",
     "stop_dashboard",
 ]

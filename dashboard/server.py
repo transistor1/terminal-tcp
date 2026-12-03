@@ -13,13 +13,25 @@ Security model:
 - Disabled unless explicitly enabled (`--dashboard`).
 - Binds 127.0.0.1 by default. `--dashboard-allow-lan` binds
   all interfaces but still requires the token and Host/Origin
-  checks; see README for the LAN threat model.
-- Token required on EVERY request (fail closed when missing):
+  checks PLUS an explicit plain-HTTP acknowledgement flag;
+  loopback + SSH tunnel (or a TLS reverse proxy) is the
+  preferred way to reach the dashboard from other devices.
+  See README for the LAN threat model.
+- Browsers cannot attach an `Authorization` header to the
+  initial navigation or to `<link>`/`<script>` subresources,
+  so the inert top-level UI and its allowlisted static
+  assets (`/`, `/index.html`, `/assets/*`, `/vendor/xterm/*`
+  filenames) are public: Host- and same-origin-checked but
+  served WITHOUT the token and containing NO session or
+  terminal data. EVERY `/api/...` route requires the token
+  (fail closed when missing):
   `Authorization: Bearer <token>`, constant-time compared.
 - Host header allowlist (loopback by default; plus local
-  hostname/IPs in LAN mode) defeats DNS rebinding. Missing
-  or foreign Host is rejected.
-- Origin/Referer, when present, must match the request Host
+  hostname/IPs in LAN mode) defeats DNS rebinding. Missing,
+  malformed, or foreign Host is rejected, as is an explicit
+  Host port that does not match the bound dashboard port.
+- Origin/Referer, when present, must be `http(s)` and match
+  the request Host on full scheme/hostname/effective-port
   (same-origin). No CORS headers are ever emitted, so a
   malicious site cannot read responses cross-origin, and the
   API has no state-changing methods for CSRF to abuse.
@@ -33,10 +45,23 @@ Liveness model:
   replay cursor and polls. Concurrent viewers are fully
   independent; a slow viewer only sees explicit gaps.
 - Health snapshots that query the OS are throttled per
-  session (bounded cache, one entry per live session) and
-  capped in concurrency, so dashboard load never blocks
+  session incarnation (bounded cache, one entry per live
+  incarnation, so a reused name never serves stale health)
+  and capped in concurrency, so dashboard load never blocks
   MCP/PTY work. Throttled responses carry
   `"throttled": true` with the cached payload.
+- The session list gathers per-session health concurrently
+  (bounded pool), never via serial blocking OS queries.
+- The HTTP server bounds concurrent connections and sets
+  socket timeouts, so slow clients cannot exhaust threads.
+
+Registry model:
+- When the CLI runs `terminal_mcp.py` as `__main__`, the
+  live registry lives in the `__main__` module namespace,
+  while `import terminal_mcp` would create a SEPARATE empty
+  registry. The CLI therefore injects its real registry via
+  `DashboardSessionSource`; the import-based lookup is only
+  a default for embedded/test use.
 """
 
 import hashlib
@@ -46,9 +71,11 @@ import logging
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger("terminal_mcp.dashboard")
@@ -60,6 +87,15 @@ HEALTH_MIN_INTERVAL = 2.0
 
 # Max concurrent OS process queries from dashboard threads.
 HEALTH_MAX_CONCURRENT = 2
+
+# Max concurrent dashboard HTTP connections served. The
+# accept loop blocks for a free slot (listen-backlog
+# backpressure) instead of spawning unbounded threads.
+DASHBOARD_MAX_CONCURRENT_REQUESTS = 32
+
+# Per-connection socket timeout in seconds. Bounds slow
+# clients; comfortably above one throttled OS query.
+DASHBOARD_SOCKET_TIMEOUT = 15.0
 
 # Localhost names accepted as Host (lowercase, no port).
 _LOOPBACK_HOSTS = frozenset(
@@ -120,20 +156,74 @@ def _local_host_identities() -> set[str]:
     return names
 
 
+def _normalize_host(host: str) -> str:
+    """Lowercase hostname without brackets/trailing dot."""
+    text = (host or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if text.endswith(".") and len(text) > 1:
+        text = text[:-1]
+    return text
+
+
+def _parse_host_header(value: str) -> tuple[str, int | None] | None:
+    """Parse a Host header into (hostname, port|None).
+
+    Returns None when malformed (fail closed). The hostname
+    is normalized (lowercase, brackets stripped); port is
+    None when absent. Bare IPv6 without brackets carries no
+    port form.
+    """
+    text = (value or "").strip().lower()
+    if not text:
+        return None
+    port: int | None = None
+    if text.startswith("["):
+        # [::1] or [::1]:port
+        end = text.find("]")
+        if end == -1:
+            return None
+        host = text[1:end]
+        rest = text[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_text = rest[1:]
+            if not port_text.isdigit():
+                return None
+            port = int(port_text)
+    elif text.count(":") == 1:
+        host, port_text = text.rsplit(":", 1)
+        if not port_text.isdigit():
+            return None
+        port = int(port_text)
+    elif ":" in text:
+        # Bare IPv6 literal: no port form.
+        host = text
+    else:
+        host = text
+    host = _normalize_host(host)
+    if not host:
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    return (host, port)
+
+
 def _split_host(value: str) -> str:
-    """Lowercase Host header without port/whitespace."""
-    host = (value or "").strip().lower()
-    if host.startswith("["):
-        # [::1]:port or [::1]
-        end = host.find("]")
-        if end != -1:
-            return host[: end + 1]
-        return host
-    # host:port -> host (single colon only; bare IPv6 has
-    # no port form here and fails closed below).
-    if host.count(":") == 1:
-        host = host.rsplit(":", 1)[0]
-    return host
+    """Lowercase Host header without port/whitespace.
+
+    Compatibility wrapper: returns "" when malformed.
+    Prefer _parse_host_header for new checks.
+    """
+    parsed = _parse_host_header(value)
+    if parsed is None:
+        return ""
+    return parsed[0]
+
+
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
 
 
 @dataclass
@@ -144,6 +234,7 @@ class DashboardConfig:
     port: int = DASHBOARD_DEFAULT_PORT
     token: str = ""
     allow_lan: bool = False
+    allow_lan_plain_http_ack: bool = False
     health_min_interval: float = HEALTH_MIN_INTERVAL
     static_dir: Path | None = None
 
@@ -152,12 +243,22 @@ class DashboardConfig:
             raise ValueError("dashboard is not enabled")
         if not self.token:
             raise ValueError(
-                "dashboard token is required: pass "
-                "--dashboard-token or set "
-                "TERMINAL_MCP_DASHBOARD_TOKEN"
+                "dashboard token is required: set "
+                "TERMINAL_MCP_DASHBOARD_TOKEN "
+                "(preferred) or pass --dashboard-token"
             )
         if not 0 <= int(self.port) <= 65535:
             raise ValueError("invalid dashboard port")
+        if self.allow_lan and not self.allow_lan_plain_http_ack:
+            raise ValueError(
+                "LAN binding requires explicit insecure "
+                "plain-HTTP acknowledgement "
+                "(--dashboard-allow-lan-plain-http): direct "
+                "LAN HTTP exposes the token and terminal "
+                "output to the network. Prefer loopback "
+                "with an SSH tunnel or an authenticated "
+                "TLS reverse proxy. See README."
+            )
 
     @property
     def bind_host(self) -> str:
@@ -205,6 +306,48 @@ def _list_sessions_copy():
     return items
 
 
+@dataclass
+class DashboardSessionSource:
+    """Injectable session-registry callbacks.
+
+    The CLI (`terminal_mcp.py` running as `__main__`) MUST
+    pass a source bound to its own live registry: a bare
+    `import terminal_mcp` from the dashboard would create a
+    second module instance with a separate EMPTY registry.
+    The import-based default below is only for embedded or
+    test use where the importer shares one module instance.
+    """
+
+    get_session: Callable[[str], Any | None]
+    list_sessions: Callable[[], list]
+
+
+def _default_session_source() -> DashboardSessionSource:
+    return DashboardSessionSource(
+        get_session=_get_session_copy,
+        list_sessions=_list_sessions_copy,
+    )
+
+
+# Inert top-level UI paths servable without the token.
+# Browsers cannot attach Authorization to the initial
+# navigation or to <link>/<script> subresources, so these
+# (plus the allowlisted /assets/ and /vendor/xterm/
+# filenames) are public. They NEVER contain session or
+# terminal data; Host and same-origin checks still apply.
+_PUBLIC_INDEX_PATHS = frozenset({"/", "/index.html"})
+
+
+def _is_public_path(path: str) -> bool:
+    if path in _PUBLIC_INDEX_PATHS:
+        return True
+    if path.startswith("/assets/"):
+        return path[len("/assets/") :] in _ASSET_FILES
+    if path.startswith("/vendor/xterm/"):
+        return path[len("/vendor/xterm/") :] in _VENDOR_FILES
+    return False
+
+
 class DashboardApp:
     """Socket-free dashboard request logic (read-only).
 
@@ -215,16 +358,44 @@ class DashboardApp:
     binding sockets.
     """
 
-    def __init__(self, config: DashboardConfig):
+    def __init__(
+        self,
+        config: DashboardConfig,
+        session_source: DashboardSessionSource | None = None,
+    ):
         config.validate()
         self.config = config
-        self.allowed_hosts = config.allowed_hosts()
-        # Bounded: one health entry per live session max.
+        self.allowed_hosts = frozenset(
+            _normalize_host(host)
+            for host in config.allowed_hosts()
+        )
+        # Effective dashboard port for Host/Origin port
+        # checks. Configured port until a bound server
+        # overwrites it with the actual bound port (needed
+        # when binding ephemeral port 0). Zero means
+        # "unknown": port equality is skipped.
+        try:
+            self.server_port = int(config.port)
+        except (TypeError, ValueError):
+            self.server_port = 0
+        self._source = (
+            session_source or _default_session_source()
+        )
+        # Bounded: one health entry per live session
+        # INCARNATION max (keyed (name, incarnation) so a
+        # reused name never serves the previous
+        # incarnation's cached health).
         self.health_cache: dict = {}
         self.health_lock = threading.Lock()
         self.health_sem = threading.Semaphore(
             HEALTH_MAX_CONCURRENT
         )
+
+    def _get_session(self, name: str):
+        return self._source.get_session(name)
+
+    def _list_sessions(self):
+        return self._source.list_sessions()
 
     # -- main entry ----------------------------------------
 
@@ -248,23 +419,37 @@ class DashboardApp:
         guarded = self._check_host(lower)
         if guarded is not None:
             return guarded
-        guarded = self._check_auth(lower)
-        if guarded is not None:
-            return guarded
         guarded = self._check_origin(lower)
         if guarded is not None:
             return guarded
+        # Inert public UI/assets load WITHOUT the token
+        # (browsers cannot attach it pre-app); every
+        # session/API route still requires the token.
+        if not _is_public_path(path):
+            guarded = self._check_auth(lower)
+            if guarded is not None:
+                return guarded
         return self._route(path, query)
 
-    # -- guards (host -> auth -> origin) -------------------
+    # -- guards (host -> origin -> auth-for-api) -----------
 
     def _check_host(self, lower: dict) -> DashboardResponse | None:
         raw = lower.get("host", "")
-        if not raw:
+        if not raw or not raw.strip():
             return self._json(
                 400, {"error": "missing_host_header"}
             )
-        if _split_host(raw) not in self.allowed_hosts:
+        parsed = _parse_host_header(raw)
+        if parsed is None:
+            return self._json(403, {"error": "forbidden_host"})
+        hostname, port = parsed
+        if hostname not in self.allowed_hosts:
+            return self._json(403, {"error": "forbidden_host"})
+        if (
+            port is not None
+            and self.server_port
+            and port != self.server_port
+        ):
             return self._json(403, {"error": "forbidden_host"})
         return None
 
@@ -293,22 +478,62 @@ class DashboardApp:
     def _check_origin(
         self, lower: dict
     ) -> DashboardResponse | None:
+        # Full same-origin check: scheme (http/https only)
+        # + hostname + effective port must match the Host
+        # the request arrived on. Absent Origin/Referer
+        # (bookmark navigation, curl) is allowed.
+        parsed_host = _parse_host_header(
+            lower.get("host", "")
+        )
+        if parsed_host is None:
+            # _check_host already rejected this; be safe.
+            return self._json(
+                403, {"error": "forbidden_host"}
+            )
+        request_host, request_port = parsed_host
+        # Effective request port: explicit Host port wins,
+        # else the bound dashboard port. Zero/unknown
+        # skips the port comparison (hostname still
+        # enforced).
+        request_effective = (
+            request_port or self.server_port or None
+        )
         for header in ("origin", "referer"):
-            value = lower.get(header, "")
+            value = (lower.get(header, "") or "").strip()
             if not value:
                 continue
             try:
-                origin_host = (
-                    urlsplit(value).hostname or ""
-                ).lower()
+                split = urlsplit(value)
+                scheme = (split.scheme or "").lower()
+                origin_host = _normalize_host(
+                    split.hostname or ""
+                )
             except Exception:
                 return self._json(
                     403, {"error": "forbidden_origin"}
                 )
-            request_host = _split_host(
-                lower.get("host", "")
-            ).strip("[]")
-            if origin_host != request_host:
+            if scheme not in ("http", "https"):
+                # Includes opaque "null", file://, ftp://.
+                return self._json(
+                    403, {"error": "forbidden_origin"}
+                )
+            if not origin_host or origin_host != request_host:
+                return self._json(
+                    403, {"error": "forbidden_origin"}
+                )
+            try:
+                origin_port = split.port
+            except ValueError:
+                return self._json(
+                    403, {"error": "forbidden_origin"}
+                )
+            origin_effective = (
+                origin_port or _default_port(scheme)
+            )
+            if (
+                request_effective is not None
+                and origin_effective != request_effective
+            ):
                 return self._json(
                     403, {"error": "forbidden_origin"}
                 )
@@ -426,8 +651,13 @@ class DashboardApp:
         )
 
     def _handle_api_sessions(self) -> DashboardResponse:
-        entries = []
-        for name, session in _list_sessions_copy():
+        items = self._list_sessions()
+        # Lock-only activity first (fast, never blocks on
+        # the OS), then health concurrently: a serial OS
+        # query per session would stall the list behind
+        # N x PROCESS_OBSERVE_TIMEOUT.
+        snapshots: list = []
+        for name, session in items:
             try:
                 activity = session.activity_snapshot()
             except Exception:
@@ -435,7 +665,14 @@ class DashboardApp:
                     "DASHBOARD activity failed"
                 )
                 continue
-            health = self.cached_health(name, session)
+            snapshots.append((name, session, activity))
+        healths = self._gather_health_concurrent(
+            [(name, session) for name, session, _ in snapshots]
+        )
+        entries = []
+        for (name, _session, activity), health in zip(
+            snapshots, healths
+        ):
             entries.append(
                 {
                     "name": name,
@@ -475,8 +712,13 @@ class DashboardApp:
                     ),
                 }
             )
-        # Prune cache entries for gone sessions (bounded).
-        live = {name for name, _ in _list_sessions_copy()}
+        # Prune cache entries for gone incarnations
+        # (bounded: one entry per live incarnation max).
+        live = set()
+        for name, session in self._list_sessions():
+            live.add(
+                (name, getattr(session, "incarnation", None))
+            )
         with self.health_lock:
             stale = [
                 key
@@ -486,6 +728,48 @@ class DashboardApp:
             for key in stale:
                 del self.health_cache[key]
         return self._json(200, {"sessions": entries})
+
+    def _gather_health_concurrent(
+        self, pairs: list
+    ) -> list:
+        """Bounded-parallel cached_health for list path."""
+        import terminal_mcp
+
+        if not pairs:
+            return []
+        timeout = (
+            terminal_mcp.PROCESS_OBSERVE_TIMEOUT + 5.0
+        )
+        workers = min(len(pairs), HEALTH_MAX_CONCURRENT)
+        with ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="dashboard-list-health",
+        ) as pool:
+            futures = [
+                pool.submit(self.cached_health, name, session)
+                for name, session in pairs
+            ]
+            results = []
+            for (name, _session), future in zip(
+                pairs, futures
+            ):
+                try:
+                    results.append(
+                        future.result(timeout=timeout)
+                    )
+                except Exception:
+                    logger.exception(
+                        "DASHBOARD list health failed"
+                    )
+                    results.append(
+                        {
+                            "name": name,
+                            "health": "unknown",
+                            "evidence": "observation_failed",
+                            "throttled": False,
+                        }
+                    )
+            return results
 
     def _handle_api_session(
         self, rest: str, query: str
@@ -497,7 +781,7 @@ class DashboardApp:
             return self._json(404, {"error": "not_found"})
         _sessions, name, leaf = parts
         name = unquote(name)
-        session = _get_session_copy(name)
+        session = self._get_session(name)
         if session is None:
             return self._json(
                 404,
@@ -532,6 +816,28 @@ class DashboardApp:
                 },
             )
         cursor = params.get("cursor", "0")
+        if not wanted and _is_resume_cursor(cursor):
+            # Resuming mid-stream without an incarnation
+            # cannot prove the stream is still the same
+            # session object: a reused name would silently
+            # mix the new stream with the old one. Fresh
+            # attaches (cursor at retention start) and
+            # invalid cursors (which reset to start) do
+            # not need it.
+            return self._json(
+                400,
+                {
+                    "error": "incarnation_required",
+                    "name": name,
+                    "incarnation": current,
+                    "detail": (
+                        "resuming from a nonzero cursor "
+                        "requires the incarnation from "
+                        "/api/sessions; re-attach with the "
+                        "current incarnation"
+                    ),
+                },
+            )
         max_chars = _parse_int(
             params.get("max_chars", ""), None
         )
@@ -598,12 +904,18 @@ class DashboardApp:
         return self._json(200, snapshot)
 
     def cached_health(self, name, session) -> dict:
-        """Throttled health with OS query (bounded cache)."""
+        """Throttled health with OS query (bounded cache).
+
+        Cache key is (name, incarnation): after a name is
+        reused, the new incarnation never inherits the old
+        incarnation's cached health.
+        """
         import terminal_mcp
 
+        key = (name, getattr(session, "incarnation", None))
         now = time.monotonic()
         with self.health_lock:
-            cached = self.health_cache.get(name)
+            cached = self.health_cache.get(key)
             if cached is not None:
                 timestamp, payload = cached
                 if (
@@ -621,7 +933,7 @@ class DashboardApp:
         )
         if not acquired:
             with self.health_lock:
-                cached = self.health_cache.get(name)
+                cached = self.health_cache.get(key)
             if cached is not None:
                 _ts, payload = cached
                 throttled = dict(payload)
@@ -652,7 +964,7 @@ class DashboardApp:
             payload = dict(payload)
             payload["throttled"] = False
             with self.health_lock:
-                self.health_cache[name] = (now, payload)
+                self.health_cache[key] = (now, payload)
                 return dict(payload)
         finally:
             self.health_sem.release()
@@ -675,6 +987,26 @@ def _parse_int(text: str, default):
         return int(text.strip())
     except (AttributeError, TypeError, ValueError):
         return default
+
+
+def _is_resume_cursor(cursor) -> bool:
+    """True when the cursor resumes past retention start.
+
+    Fresh attaches ("0", 0, "", "0:0", "1:0") parse to the
+    (1, 0) resume point, as do invalid cursors (which the
+    core sanitizes to start and which get `cursor_reset`
+    treatment instead). Anything else is a genuine resume
+    that must carry its session incarnation.
+    """
+    try:
+        import terminal_mcp
+
+        seq, offset = terminal_mcp._parse_replay_cursor(
+            cursor
+        )
+        return (seq, offset) != (1, 0)
+    except Exception:
+        return False
 
 
 def _cursor_was_reset(cursor) -> bool:
@@ -739,20 +1071,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     server_version = "TerminalMCPDashboard/1.0"
 
+    # Per-connection socket timeout: applied to the
+    # accepted socket in setup() so slow clients cannot
+    # hold handler threads forever.
+    timeout = DASHBOARD_SOCKET_TIMEOUT
+
     @property
     def _app(self) -> DashboardApp:
         return self.server.dashboard_app
 
     def log_message(self, fmt, *args):
         # Never log query strings, headers, or bodies:
-        # method + path + status only.
+        # method + path + status only. Defensive: error
+        # paths (e.g. idle-timeout logging) run before
+        # parse_request sets command/path.
+        command = getattr(self, "command", "<none>")
         try:
             path = urlsplit(self.path).path
         except Exception:
             path = "<unparseable>"
         logger.info(
             "DASHBOARD %s %s -> %s",
-            self.command,
+            command,
             path,
             args[1] if len(args) > 1 else "?",
         )
@@ -799,24 +1139,90 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 class DashboardServer(ThreadingHTTPServer):
-    """Threaded dashboard server (daemon threads)."""
+    """Threaded dashboard server (daemon threads).
+
+    Concurrency is bounded: at most
+    DASHBOARD_MAX_CONCURRENT_REQUESTS connections are
+    served at once; excess connections wait in the listen
+    backlog (backpressure) instead of spawning unbounded
+    threads. Accepted sockets carry a timeout.
+    """
 
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, config: DashboardConfig):
-        app = DashboardApp(config)
-        super().__init__(
-            (config.bind_host, config.port), DashboardHandler
+    def __init__(
+        self,
+        config: DashboardConfig,
+        session_source: DashboardSessionSource | None = None,
+        max_concurrent_requests: int = (
+            DASHBOARD_MAX_CONCURRENT_REQUESTS
+        ),
+        socket_timeout: float = DASHBOARD_SOCKET_TIMEOUT,
+    ):
+        app = DashboardApp(config, session_source)
+        self._request_sem = threading.Semaphore(
+            max_concurrent_requests
         )
+        self._socket_timeout = socket_timeout
+        # The handler reapplies its own timeout in setup(),
+        # so a per-server subclass carries the configured
+        # value (get_request's settimeout covers only the
+        # pre-handler window).
+        handler_cls = type(
+            "BoundDashboardHandler",
+            (DashboardHandler,),
+            {"timeout": socket_timeout},
+        )
+        super().__init__(
+            (config.bind_host, config.port), handler_cls
+        )
+        # The app's Host/Origin port checks need the real
+        # bound port (matters for ephemeral port 0).
+        app.server_port = self.server_address[1]
         self.dashboard_app = app
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        try:
+            request.settimeout(self._socket_timeout)
+        except OSError:
+            pass
+        return request, client_address
+
+    def process_request(self, request, client_address):
+        # Bound handler threads: block for a slot. This
+        # pauses the accept loop under overload (listen
+        # backlog absorbs the burst); handler threads never
+        # depend on the accept loop, so no deadlock.
+        self._request_sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(
+                request, client_address
+            )
+        finally:
+            self._request_sem.release()
 
 
 def start_dashboard(
     config: DashboardConfig,
+    session_source: DashboardSessionSource | None = None,
 ) -> tuple[DashboardServer, threading.Thread]:
-    """Start the dashboard in a background thread."""
-    server = DashboardServer(config)
+    """Start the dashboard in a background thread.
+
+    The CLI must pass a session_source bound to its live
+    `__main__` registry (see DashboardSessionSource).
+    """
+    server = DashboardServer(
+        config, session_source=session_source
+    )
     if not vendor_assets_available(
         config.static_dir or _repo_root()
     ):
