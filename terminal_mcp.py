@@ -103,17 +103,46 @@ SHUTDOWN_TIMEOUT = 3.0
 #   Consuming reads and flushes never affect replay,
 #   and replay overflow never affects consuming reads.
 # - Replay is bounded by both characters and segments.
-# - Readers poll by monotonic sequence cursor. There
-#   are no subscriber queues and no wakeup events to
-#   lose: a slow poller simply sees an explicit gap.
+# - Readers poll by monotonic cursor with explicit
+#   intra-segment offset. Integer cursor N means "last
+#   fully consumed seq is N" (0 = nothing seen);
+#   string cursor "S:O" means "resume inside seq S at
+#   char offset O". There are no subscriber queues and
+#   no wakeup events to lose: a slow poller simply sees
+#   an explicit gap. Pagination is LOSSLESS: a segment
+#   larger than max_chars is returned head-first across
+#   successive polls; no cursor silently skips retained
+#   data. `gap` means retention loss (evicted segments
+#   or truncated oversized-append prefix); `has_more`
+#   (`truncated` alias) means pagination remainder, not
+#   loss. Windows PTY chunks may exceed the read cap.
 # - Snapshot/read-since primitives are thread-safe and
 #   nonblocking (single short lock, copy under lock).
-# - Health never infers idle from silence. Idle requires
-#   positive evidence (no child processes and no script
-#   running). If process observation is unsupported or
-#   fails, health is "unknown".
+# - Health never infers idle from silence OR from zero
+#   descendants alone. Shell builtins/functions run
+#   inside the shell PID with no child; dequeued or
+#   in-flight writes and jobs starting during the OS
+#   query are invisible to a point-in-time `ps` snapshot.
+#   Zero descendants is therefore "unknown" with
+#   explicit `no_descendants_observed` evidence, NEVER
+#   GC/dispose eligibility. "idle" requires positive
+#   safe prompt/completion evidence (not available in
+#   phase 1) and is not returned in phase 1.
+# - Missing shell PID or empty/malformed `ps` output is
+#   observation FAILURE ("unknown"), never successful
+#   zero children.
 # - OS process queries run OUTSIDE all session locks and
-#   never touch the live PTY object.
+#   never touch the live PTY object. Cached state is
+#   REVALIDATED after the query (exit/script/queue/
+#   timestamps) because the session may change during
+#   the blocking observation window.
+# - Dashboard-facing health telemetry exposes executable
+#   name only (comm), never full argument strings, to
+#   avoid leaking secrets/tokens. See
+#   _PROCESS_NAME_ONLY_NOTE for limitations.
+# - Activity timestamps are monotonic under concurrent
+#   submissions (max-merge under lock); wall clock is
+#   display-only, monotonic clock governs recency.
 #
 # Late-join limitation: replay is a bounded raw byte
 # stream, not a terminal emulator snapshot. A late
@@ -309,16 +338,139 @@ def strip_ansi(text: str) -> str:
 _FOREGROUND_NOTE_PHASE1 = (
     "Foreground PID is not queried in phase 1: determining "
     "it would require touching the live PTY or fragile "
-    "tty/tpgid mapping. Children list is authoritative for "
-    "busy/idle; foreground stays None."
+    "tty/tpgid mapping. Children list is positive busy "
+    "evidence only; zero descendants is NOT idle proof "
+    "(shell builtins/functions, in-flight writes, and "
+    "jobs starting during the query are invisible). "
+    "Foreground stays None."
 )
+
+_PROCESS_NAME_ONLY_NOTE = (
+    "Dashboard telemetry exposes executable name only "
+    "(ps comm), never full argument strings, to avoid "
+    "leaking secrets/tokens/paths. Limitations: comm may "
+    "be truncated (15 chars on Linux), may collide across "
+    "distinct commands, and cannot distinguish same-binary "
+    "invocations with different flags. Use opt-in "
+    "include_process_args=True only in trusted contexts."
+)
+
+
+def _sanitize_process_tree_for_dashboard(
+    process_tree: dict,
+    include_args: bool = False,
+) -> dict:
+    """Return dashboard-safe copy of a process-tree dict.
+
+    Default strips full argument strings, keeping only
+    executable name (comm) per child to avoid leaking
+    secrets/tokens/paths in dashboard telemetry. Pass
+    include_args=True only in trusted contexts.
+
+    Never raises; malformed input yields sanitized empty
+    children with preserved error/supported fields.
+    """
+    try:
+        raw_children = process_tree.get("children") or []
+    except Exception:
+        raw_children = []
+    try:
+        if include_args:
+            children = [
+                {
+                    "pid": c.get("pid"),
+                    "ppid": c.get("ppid"),
+                    "name": c.get("name"),
+                    "args": c.get("args", ""),
+                }
+                for c in raw_children
+                if isinstance(c, dict)
+            ]
+        else:
+            children = [
+                {
+                    "pid": c.get("pid"),
+                    "ppid": c.get("ppid"),
+                    "name": c.get("name"),
+                }
+                for c in raw_children
+                if isinstance(c, dict)
+            ]
+        out = dict(process_tree)
+        out["children"] = children
+        out["args_redacted"] = not include_args
+        if not include_args:
+            out["process_name_note"] = _PROCESS_NAME_ONLY_NOTE
+        return out
+    except Exception:
+        try:
+            return {
+                "supported": bool(
+                    process_tree.get("supported", False)
+                ),
+                "method": process_tree.get("method"),
+                "shell_pid": process_tree.get("shell_pid"),
+                "children": [],
+                "foreground": None,
+                "foreground_note": _FOREGROUND_NOTE_PHASE1,
+                "error": process_tree.get("error"),
+                "args_redacted": True,
+                "process_name_note": (
+                    _PROCESS_NAME_ONLY_NOTE
+                ),
+            }
+        except Exception:
+            return {
+                "supported": False,
+                "method": None,
+                "shell_pid": None,
+                "children": [],
+                "foreground": None,
+                "foreground_note": _FOREGROUND_NOTE_PHASE1,
+                "error": "sanitize failed",
+                "args_redacted": True,
+                "process_name_note": (
+                    _PROCESS_NAME_ONLY_NOTE
+                ),
+            }
 
 
 def _observe_process_tree_unix(
     shell_pid: int,
     timeout: float,
 ) -> dict:
-    """Observe Unix children via `ps` without touching PTY."""
+    """Observe Unix children via `ps` without touching PTY.
+
+    Snapshot limitations (TOCTOU): `ps` is a point-in-time
+    listing. Shell builtins/functions execute inside the
+    shell PID with no descendant; writes dequeued or in
+    flight and jobs forked after the listing starts are
+    invisible. Empty output, zero parseable rows, or a
+    listing that omits the shell PID itself is observation
+    FAILURE (error set), never successful zero children.
+    """
+    # Missing/invalid shell PID is observation failure,
+    # never successful zero children. supported=True so
+    # health maps it to observation_failed (not
+    # unsupported). Bool excluded (bool is int subclass).
+    if (
+        not isinstance(shell_pid, int)
+        or isinstance(shell_pid, bool)
+        or shell_pid <= 0
+    ):
+        return {
+            "supported": True,
+            "method": "ps",
+            "shell_pid": shell_pid,
+            "children": [],
+            "foreground": None,
+            "foreground_note": _FOREGROUND_NOTE_PHASE1,
+            "error": (
+                "shell PID missing or invalid; cannot "
+                "attribute descendants"
+            ),
+        }
+
     try:
         completed = subprocess.run(
             [
@@ -377,19 +529,44 @@ def _observe_process_tree_unix(
             ),
         }
 
+    stdout = completed.stdout or ""
+    if not stdout.strip():
+        return {
+            "supported": True,
+            "method": "ps",
+            "shell_pid": shell_pid,
+            "children": [],
+            "foreground": None,
+            "foreground_note": _FOREGROUND_NOTE_PHASE1,
+            "error": (
+                "ps returned empty output; cannot prove "
+                "zero descendants"
+            ),
+        }
+
     try:
         by_ppid: dict[int, list[dict]] = {}
-        for line in (completed.stdout or "").splitlines():
-            parts = line.strip().split(None, 3)
+        seen_pids: set[int] = set()
+        parsed_rows = 0
+        malformed_rows = 0
+        for line in stdout.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 3)
             if len(parts) < 3:
+                malformed_rows += 1
                 continue
             try:
                 pid = int(parts[0])
                 ppid = int(parts[1])
             except ValueError:
+                malformed_rows += 1
                 continue
             name = parts[2]
             args = parts[3] if len(parts) > 3 else ""
+            seen_pids.add(pid)
+            parsed_rows += 1
             by_ppid.setdefault(ppid, []).append(
                 {
                     "pid": pid,
@@ -398,6 +575,37 @@ def _observe_process_tree_unix(
                     "args": args,
                 }
             )
+
+        if parsed_rows == 0:
+            return {
+                "supported": True,
+                "method": "ps",
+                "shell_pid": shell_pid,
+                "children": [],
+                "foreground": None,
+                "foreground_note": _FOREGROUND_NOTE_PHASE1,
+                "error": (
+                    "ps output contained no parseable rows "
+                    f"({malformed_rows} malformed); cannot "
+                    "prove zero descendants"
+                ),
+            }
+
+        if shell_pid not in seen_pids:
+            return {
+                "supported": True,
+                "method": "ps",
+                "shell_pid": shell_pid,
+                "children": [],
+                "foreground": None,
+                "foreground_note": _FOREGROUND_NOTE_PHASE1,
+                "error": (
+                    f"shell PID {shell_pid} absent from ps "
+                    "output (shell may have exited or "
+                    "listing truncated); cannot prove zero "
+                    "descendants"
+                ),
+            }
 
         children: list[dict] = []
         stack = list(by_ppid.get(shell_pid, []))
@@ -437,7 +645,29 @@ def _observe_process_tree(
     system: str,
     timeout: float = PROCESS_OBSERVE_TIMEOUT,
 ) -> dict:
-    """Dispatch best-effort observation. Never raises."""
+    """Dispatch best-effort observation. Never raises.
+
+    Missing shell PID is observation failure (supported
+    method, error set), never successful zero children.
+    Bool excluded (bool is int subclass).
+    """
+    if (
+        not isinstance(shell_pid, int)
+        or isinstance(shell_pid, bool)
+        or shell_pid <= 0
+    ):
+        return {
+            "supported": True,
+            "method": "ps" if system in ("Darwin", "Linux") else None,
+            "shell_pid": shell_pid,
+            "children": [],
+            "foreground": None,
+            "foreground_note": _FOREGROUND_NOTE_PHASE1,
+            "error": (
+                "shell PID missing or invalid; cannot "
+                "attribute descendants"
+            ),
+        }
     try:
         if system in ("Darwin", "Linux"):
             return _observe_process_tree_unix(
@@ -599,6 +829,75 @@ finally:
     except OSError:
         pass
 '''
+
+
+# ============================================================
+# REPLAY CURSOR HELPERS (lossless pagination)
+# ============================================================
+#
+# Cursor semantics (backward compatible):
+# - int N: "last fully consumed seq is N" (0 = nothing
+#   seen). Resume point is (N+1, offset 0).
+# - str "S:O": "resume inside seq S at char offset O"
+#   (O chars of S already consumed). "S:0" is equivalent
+#   to int S-1 (positioned before S).
+# - next_cursor is int at segment boundaries (fully
+#   consumed) and "S:O" mid-segment (partial). Clients
+#   must store it opaquely and pass it back verbatim.
+# - Invalid cursors sanitize to 0 (from start) with no
+#   exception; future cursors clamp to head with empty
+#   results and gap=False.
+
+
+def _parse_replay_cursor(cursor) -> tuple[int, int]:
+    """Parse cursor to resume point (seq, offset).
+
+    Returns (resume_seq, resume_offset) where resume_seq
+    is the next seq to read and resume_offset is the char
+    offset within it. Invalid input yields (1, 0).
+    """
+    try:
+        if isinstance(cursor, str):
+            text = cursor.strip()
+            if ":" in text:
+                seq_part, off_part = text.split(":", 1)
+                seq = int(seq_part.strip())
+                off = int(off_part.strip())
+            else:
+                # Bare numeric string behaves like int.
+                seq = int(text)
+                # int N means last-seen N -> resume N+1.
+                return (seq + 1, 0) if seq >= 0 else (1, 0)
+            if seq < 1 or off < 0:
+                return (1, 0)
+            return (seq, off)
+        seq_int = int(cursor)  # type: ignore[arg-type]
+        if seq_int < 0:
+            return (1, 0)
+        return (seq_int + 1, 0)
+    except (TypeError, ValueError, AttributeError):
+        return (1, 0)
+
+
+def _format_replay_cursor(seq: int, offset: int):
+    """Format resume position as next_cursor.
+
+    Boundary (offset 0 at seq S fully consumed through
+    S-1... callers pass last-consumed seq) is int; use
+    _format_boundary for that case. This formats a
+    mid-segment resume as "S:O".
+    """
+    return f"{seq}:{offset}"
+
+
+def _unpack_replay_entry(entry) -> tuple[int, str, int]:
+    """Unpack (seq, text[, prefix_dropped]) tolerantly."""
+    try:
+        if len(entry) == 3:
+            return int(entry[0]), str(entry[1]), int(entry[2])
+        return int(entry[0]), str(entry[1]), 0
+    except Exception:
+        return (0, "", 0)
 
 
 # ============================================================
@@ -830,26 +1129,44 @@ class TerminalSession:
             self._process_observer = None
 
     def _record_submit(self):
-        """Record last submitted-command time. Never raises."""
+        """Record last submitted-command time. Never raises.
+
+        Monotonic under concurrency: two threads may sample
+        time.monotonic() out of order (A samples later but
+        B acquires the lock later). Max-merge under lock so
+        the stored mono clock never moves backwards. Wall
+        clock follows the winning mono sample (display
+        only); recency is governed by mono.
+        """
         try:
             self._ensure_observability_state()
             now_wall = time.time()
             now_mono = time.monotonic()
             with self._activity_lock:
-                self.last_submit_wall = now_wall
-                self.last_submit_mono = now_mono
+                prev = self.last_submit_mono
+                if prev is None or now_mono >= prev:
+                    self.last_submit_wall = now_wall
+                    self.last_submit_mono = now_mono
         except Exception:
             logger.exception(
                 "OBSERVABILITY submit timestamp failed",
             )
 
     def _record_output_time(self, wall: float, mono: float):
-        """Record last actual-output time. Never raises."""
+        """Record last actual-output time. Never raises.
+
+        Monotonic under concurrency (max-merge; see
+        _record_submit). Reader is single-threaded in
+        production, but hermetic tests and future
+        multi-producer paths must not regress recency.
+        """
         try:
             self._ensure_observability_state()
             with self._activity_lock:
-                self.last_output_wall = wall
-                self.last_output_mono = mono
+                prev = self.last_output_mono
+                if prev is None or mono >= prev:
+                    self.last_output_wall = wall
+                    self.last_output_mono = mono
         except Exception:
             logger.exception(
                 "OBSERVABILITY output timestamp failed",
@@ -861,6 +1178,11 @@ class TerminalSession:
         Bounded by REPLAY_MAX_CHARS and
         REPLAY_MAX_SEGMENTS. Oldest segments evict first;
         evicted counts feed explicit gap reporting.
+        Each entry is (seq, text, prefix_dropped) where
+        prefix_dropped is retention loss within that seq
+        (oversized-append tail truncation). A truncated-
+        retained seq reports gap=True when first read from
+        its start, even though its seq is retained.
         Single short lock; no waits; no PTY.
         """
         try:
@@ -870,7 +1192,7 @@ class TerminalSession:
             with self._replay_lock:
                 seq = self._replay_next_seq
                 self._replay_next_seq += 1
-                self._replay_segments.append((seq, chunk))
+                self._replay_segments.append((seq, chunk, 0))
                 self._replay_chars += len(chunk)
 
                 while (
@@ -880,27 +1202,45 @@ class TerminalSession:
                 ):
                     if not self._replay_segments:
                         break
-                    old_seq, old_text = self._replay_segments.popleft()
+                    old_entry = self._replay_segments.popleft()
+                    if len(old_entry) == 3:
+                        old_seq, old_text, old_prefix = (
+                            old_entry
+                        )
+                    else:  # backward compat: legacy 2-tuple
+                        old_seq, old_text = old_entry
+                        old_prefix = 0
                     # If a single chunk exceeds the char
                     # bound, retain its tail as the same
                     # sequence so the buffer stays bounded
-                    # while keeping monotonic seq.
+                    # while keeping monotonic seq. Record
+                    # prefix loss so readers see gap=True.
                     if (
                         not self._replay_segments
                         and len(old_text) > REPLAY_MAX_CHARS
                     ):
                         kept = old_text[-REPLAY_MAX_CHARS:]
-                        dropped = len(old_text) - len(kept)
+                        dropped_now = len(old_text) - len(kept)
+                        total_prefix = (
+                            old_prefix + dropped_now
+                        )
                         self._replay_segments.appendleft(
-                            (old_seq, kept)
+                            (old_seq, kept, total_prefix)
                         )
                         self._replay_chars = len(kept)
-                        self._replay_dropped_chars += dropped
+                        self._replay_dropped_chars += (
+                            dropped_now
+                        )
                         # Segment retained (truncated), so
                         # do not count it as dropped.
+                        # Its prefix_dropped>0 forces gap on
+                        # first read from its start.
                         break
                     self._replay_chars -= len(old_text)
                     self._replay_dropped_segments += 1
+                    # old_prefix was already counted when
+                    # truncated; only the retained tail is
+                    # newly dropped here.
                     self._replay_dropped_chars += len(old_text)
         except Exception:
             logger.exception(
@@ -1261,11 +1601,16 @@ class TerminalSession:
     # --------------------------------------------------------
     #
     # Polling model (no lost wakeups, no subscriber queues):
-    # - Client keeps `cursor` (last seen seq, 0 = none).
+    # - Client keeps opaque `next_cursor` (int boundary or
+    #   "S:O" intra-segment offset; 0 = nothing seen).
     # - Server keeps ONE bounded shared history; all
     #   clients poll the same `read_replay_since(cursor)`.
     # - Slow clients see `gap: True` with first_seq and
     #   dropped counts instead of silently missing data.
+    # - Pagination is LOSSLESS: head-first slicing with
+    #   explicit offsets; `has_more` (`truncated` alias)
+    #   means remainder awaits, `gap` means retention
+    #   loss. No cursor silently skips retained data.
     # - There are no per-client queues to overflow and
     #   no wakeup events to miss between polls.
     #
@@ -1274,30 +1619,47 @@ class TerminalSession:
     # not reconstruct emulator screen state.
 
     def replay_cursor(self) -> int:
-        """Current replay head seq (0 if empty). Nonblocking."""
+        """Current replay head seq (0 if empty). Nonblocking.
+
+        Boundary cursor (int). Partial readers hold "S:O"
+        cursors from read_replay_since(); pass them back
+        verbatim to resume losslessly.
+        """
         self._ensure_observability_state()
         with self._replay_lock:
             return self._replay_next_seq - 1
 
     def read_replay_since(
         self,
-        cursor: int = 0,
+        cursor=0,
         max_chars: int = REPLAY_MAX_READ_CHARS,
         max_segments: int = REPLAY_MAX_READ_SEGMENTS,
     ) -> dict:
         """Read raw replay segments after `cursor`. Nonblocking.
 
         Args:
-            cursor: last seen seq (0 = from start).
-            max_chars: cap on returned text chars.
+            cursor: last-seen cursor: int N (last fully
+                consumed seq, 0 = from start) or str "S:O"
+                (resume inside seq S at char offset O).
+                Invalid values sanitize to 0. Clients must
+                store `next_cursor` opaquely.
+            max_chars: cap on returned text chars (1..cap).
+                A segment larger than the cap is returned
+                head-first across polls; even max_chars=1
+                paginates losslessly.
             max_segments: cap on returned segment count.
 
         Returns dict:
         {
-          "segments": [{"seq": int, "text": str}],
-          "next_cursor": int,
-          "gap": bool,  # True if (cursor, first_seq) evicted
-          "truncated": bool,  # True if caps cut results
+          "segments": [{"seq": int, "text": str,
+                        "offset": int}],
+          "next_cursor": int | str,  # int at boundary,
+                                     # "S:O" mid-segment
+          "gap": bool,  # True on RETENTION LOSS (evicted
+                        # seqs or truncated oversized prefix)
+          "has_more": bool,  # True if retained remainder
+                             # awaits (pagination, not loss)
+          "truncated": bool,  # alias of has_more (compat)
           "first_seq": int,  # first retained seq
           "head_seq": int,   # current head seq
           "dropped_segments": int,  # total evicted
@@ -1307,37 +1669,102 @@ class TerminalSession:
 
         Thread-safe: single short lock, copy under lock.
         Never touches PTY or OS. Raw text verbatim.
+        Lossless: concatenating `text` across polls from a
+        cursor (following next_cursor) reproduces exactly
+        the retained suffix from that cursor, unless gap
+        reports retention loss.
         """
         self._ensure_observability_state()
-        try:
-            cursor = int(cursor)
-        except (TypeError, ValueError):
-            cursor = 0
-        if cursor < 0:
-            cursor = 0
-        max_chars = max(1, min(int(max_chars), REPLAY_MAX_READ_CHARS))
-        max_segments = max(
-            1, min(int(max_segments), REPLAY_MAX_READ_SEGMENTS)
+        resume_seq, resume_offset = _parse_replay_cursor(
+            cursor
         )
+        try:
+            max_chars = max(
+                1,
+                min(int(max_chars), REPLAY_MAX_READ_CHARS),
+            )
+        except (TypeError, ValueError):
+            max_chars = REPLAY_MAX_READ_CHARS
+        try:
+            max_segments = max(
+                1,
+                min(
+                    int(max_segments),
+                    REPLAY_MAX_READ_SEGMENTS,
+                ),
+            )
+        except (TypeError, ValueError):
+            max_segments = REPLAY_MAX_READ_SEGMENTS
 
         with self._replay_lock:
             next_seq = self._replay_next_seq
             head_seq = next_seq - 1
             if self._replay_segments:
-                first_seq = self._replay_segments[0][0]
+                first_entry = self._replay_segments[0]
+                f_seq, _, f_prefix = _unpack_replay_entry(
+                    first_entry
+                )
+                first_seq = f_seq
+                first_prefix = f_prefix
             else:
                 first_seq = next_seq
+                first_prefix = 0
             dropped_segments = self._replay_dropped_segments
             dropped_chars = self._replay_dropped_chars
 
-            # Future cursor: nothing new; clamp to head.
-            if cursor >= head_seq:
+            # Normalize resume_offset that already consumed
+            # its seq (offset >= len). Advance to next seq
+            # so a boundary-equivalent string cursor acts
+            # like its int boundary (no skip, no resend).
+            if self._replay_segments and resume_offset > 0:
+                for entry in self._replay_segments:
+                    seq_e, text_e, _ = (
+                        _unpack_replay_entry(entry)
+                    )
+                    if seq_e == resume_seq:
+                        if resume_offset >= len(text_e):
+                            resume_seq = seq_e + 1
+                            resume_offset = 0
+                        break
+                    if seq_e > resume_seq:
+                        break
+
+            # Gap = retention loss between cursor and first
+            # retained data: evicted whole seqs, or a
+            # truncated oversized-append prefix when reading
+            # its seq from the start.
+            if resume_seq < first_seq:
+                gap = True
+                resume_seq = first_seq
+                resume_offset = 0
+            elif (
+                resume_seq == first_seq
+                and resume_offset == 0
+                and first_prefix > 0
+                and self._replay_segments
+            ):
+                gap = True
+            else:
+                gap = False
+
+            # Future/empty: nothing new; clamp to head.
+            # Note: resume_seq == head+1 with offset 0 is
+            # the normal "caught up" boundary (int head).
+            if resume_seq > head_seq or not self._replay_segments:
+                # Empty buffer with evicted history: an old
+                # cursor still reports its gap (computed
+                # above) and advances to head.
+                if not self._replay_segments:
+                    # resume_seq was clamped to first_seq
+                    # (= next_seq = head+1) when evicted.
+                    pass
+                else:
+                    gap = False
                 return {
                     "segments": [],
-                    "next_cursor": head_seq
-                    if cursor >= next_seq
-                    else cursor,
-                    "gap": False,
+                    "next_cursor": head_seq,
+                    "gap": gap,
+                    "has_more": False,
                     "truncated": False,
                     "first_seq": first_seq,
                     "head_seq": head_seq,
@@ -1346,56 +1773,84 @@ class TerminalSession:
                     "late_join_note": LATE_JOIN_LIMITATIONS,
                 }
 
-            gap = cursor < (first_seq - 1)
-
             collected: list[dict] = []
             used_chars = 0
-            truncated = False
-            for seq, text in self._replay_segments:
-                if seq <= cursor:
+            has_more = False
+            next_cursor = None
+            for entry in self._replay_segments:
+                seq, text, _prefix = _unpack_replay_entry(
+                    entry
+                )
+                if seq < resume_seq:
+                    continue
+                if seq == resume_seq:
+                    start = resume_offset
+                else:
+                    start = 0
+                if start >= len(text):
+                    # Empty remainder (should not happen
+                    # after normalization, but never emit
+                    # empty segments or stall).
                     continue
                 if len(collected) >= max_segments:
-                    truncated = True
+                    has_more = True
                     break
-                if used_chars + len(text) > max_chars:
-                    # Segment would exceed char cap. If
-                    # nothing collected yet and the single
-                    # segment itself exceeds the cap, return
-                    # its tail so the cursor still advances
-                    # (explicit partial, still monotonic).
-                    if not collected:
-                        tail = text[-max_chars:]
-                        collected.append(
-                            {"seq": seq, "text": tail}
-                        )
-                        used_chars += len(tail)
-                    truncated = True
+                remaining_cap = max_chars - used_chars
+                if remaining_cap <= 0:
+                    has_more = True
                     break
-                collected.append({"seq": seq, "text": text})
-                used_chars += len(text)
+                remaining_in_seg = len(text) - start
+                if remaining_in_seg <= remaining_cap:
+                    sl = text[start:]
+                    collected.append(
+                        {
+                            "seq": seq,
+                            "text": sl,
+                            "offset": start,
+                        }
+                    )
+                    used_chars += len(sl)
+                    # Fully consumed this seq; continue.
+                else:
+                    # Head-first partial: return prefix slice
+                    # and resume inside same seq next poll.
+                    sl = text[start : start + remaining_cap]
+                    collected.append(
+                        {
+                            "seq": seq,
+                            "text": sl,
+                            "offset": start,
+                        }
+                    )
+                    used_chars += len(sl)
+                    next_cursor = _format_replay_cursor(
+                        seq, start + len(sl)
+                    )
+                    has_more = True
+                    break
 
-            # If caps cut the stream, more remains: the
-            # next poll resumes after last returned seq.
-            # Detect remaining without extra scan: compare
-            # last returned seq to head.
-            if collected:
-                next_cursor = collected[-1]["seq"]
-                if next_cursor < head_seq:
-                    truncated = True
+            if next_cursor is not None:
+                # Partial mid-segment resume already set.
+                pass
+            elif collected:
+                last_seq = collected[-1]["seq"]
+                next_cursor = last_seq
+                if last_seq < head_seq:
+                    has_more = True
             else:
-                # No segments matched but cursor < head:
-                # can happen only if history evicted between
-                # first_seq computation and scan (another
-                # thread appended+evicted). Report gap and
-                # advance to head so the client never spins.
+                # No segments matched despite resume within
+                # [first, head]: offset normalization raced
+                # a concurrent append/evict (lock held, so
+                # only possible if text was empty). Advance
+                # to head without claiming loss beyond gap.
                 next_cursor = head_seq
-                gap = True
 
             return {
                 "segments": collected,
                 "next_cursor": next_cursor,
                 "gap": gap,
-                "truncated": truncated,
+                "has_more": has_more,
+                "truncated": has_more,
                 "first_seq": first_seq,
                 "head_seq": head_seq,
                 "dropped_segments": dropped_segments,
@@ -1452,7 +1907,9 @@ class TerminalSession:
 
         with self._replay_lock:
             if self._replay_segments:
-                replay_first = self._replay_segments[0][0]
+                replay_first, _, _ = _unpack_replay_entry(
+                    self._replay_segments[0]
+                )
             else:
                 replay_first = self._replay_next_seq
             replay_head = self._replay_next_seq - 1
@@ -1534,71 +1991,116 @@ class TerminalSession:
         self,
         include_processes: bool = True,
         process_timeout: float = PROCESS_OBSERVE_TIMEOUT,
+        include_process_args: bool = False,
     ) -> dict:
-        """Evidence-based busy/idle/unknown/exited. No PTY.
+        """Evidence-based busy/unknown/exited. No PTY.
 
-        Health rules (never idle-from-silence):
-        - "exited" if reader observed exit or closed.
+        Health rules (never idle-from-silence, never
+        idle-from-zero-descendants):
+        - "exited" if reader observed exit or closed
+          (checked before AND revalidated after the OS
+          query).
         - "busy" if a Python script is running (positive
           evidence) or queued writes are pending, or OS
-          shows child processes of the shell.
-        - "idle" ONLY if OS positively shows zero child
-          processes AND no script/queued work.
+          shows descendant processes of the shell.
+        - "unknown" with `no_descendants_observed` if OS
+          shows zero descendants and no script/queued
+          work. Zero descendants is NOT proof of idle:
+          shell builtins/functions run inside the shell
+          PID, dequeued/in-flight writes are invisible,
+          and jobs may fork during the query. NEVER treat
+          this state as GC/dispose eligibility.
         - "unknown" if process observation is skipped,
           unsupported, or failed (and no busy evidence).
+          Missing shell PID and empty/malformed `ps`
+          output are failures, never zero-children
+          success.
+        - "idle" is RESERVED for future positive safe
+          prompt/completion evidence (not available in
+          phase 1) and is not returned in phase 1.
+
+        Snapshot limitations (TOCTOU): the OS listing is
+        point-in-time. Cached script/queue/exit/timestamp
+        state is REVALIDATED after the blocking query; a
+        script submitted, write queued, output observed, or
+        exit observed during the query wins over the
+        pre-query snapshot. Even revalidated, a descendant
+        forked after the listing instant is invisible.
 
         OS queries run AFTER all locks are released and
         never touch `self.pty`. Pass
         include_processes=False for a fast lock-only path
         (busy only via script/queue, else unknown).
+
+        Dashboard safety: `process_tree.children` exposes
+        executable name only by default (args redacted).
+        Pass include_process_args=True only in trusted
+        contexts. See _PROCESS_NAME_ONLY_NOTE.
         """
         self._ensure_observability_state()
 
+        def _read_cached():
+            # Each lock section separate (no nesting).
+            with self._activity_lock:
+                c_wall = getattr(
+                    self, "created_wall", None
+                )
+                c_submit = getattr(
+                    self, "last_submit_mono", None
+                )
+                c_output = getattr(
+                    self, "last_output_mono", None
+                )
+            j_lock = getattr(self, "job_lock", None)
+            if j_lock is not None:
+                with j_lock:
+                    j = getattr(self, "active_job", None)
+                    s_running = (
+                        j is not None
+                        and not j.completed.is_set()
+                    )
+            else:
+                j = getattr(self, "active_job", None)
+                s_running = (
+                    j is not None
+                    and not j.completed.is_set()
+                )
+            w_q = getattr(self, "write_queue", None)
+            try:
+                q = (
+                    w_q.qsize()
+                    if w_q is not None
+                    else 0
+                )
+            except Exception:
+                q = 0
+            ex = getattr(self, "exited", None)
+            al = (
+                not ex.is_set()
+                if ex is not None
+                else True
+            )
+            cl = bool(getattr(self, "closed", False))
+            return {
+                "created_wall": c_wall,
+                "last_submit_mono": c_submit,
+                "last_output_mono": c_output,
+                "script_running": s_running,
+                "queued": q,
+                "alive": al,
+                "closed": cl,
+            }
+
         # Copy state under short locks, then release
         # BEFORE any OS query. Never nest locks.
-        with self._activity_lock:
-            created_wall = getattr(
-                self, "created_wall", None
-            )
-            last_submit_mono = getattr(
-                self, "last_submit_mono", None
-            )
-            last_output_mono = getattr(
-                self, "last_output_mono", None
-            )
-
-        job_lock = getattr(self, "job_lock", None)
-        if job_lock is not None:
-            with job_lock:
-                job = getattr(self, "active_job", None)
-                script_running = (
-                    job is not None
-                    and not job.completed.is_set()
-                )
-        else:
-            job = getattr(self, "active_job", None)
-            script_running = (
-                job is not None
-                and not job.completed.is_set()
-            )
-
-        write_queue = getattr(self, "write_queue", None)
-        try:
-            queued = (
-                write_queue.qsize()
-                if write_queue is not None
-                else 0
-            )
-        except Exception:
-            queued = 0
-
-        exited = getattr(self, "exited", None)
-        alive = (
-            not exited.is_set()
-            if exited is not None
-            else True
-        )
-        closed = bool(getattr(self, "closed", False))
+        pre = _read_cached()
+        created_wall = pre["created_wall"]
+        last_submit_mono = pre["last_submit_mono"]
+        last_output_mono = pre["last_output_mono"]
+        script_running = pre["script_running"]
+        queued = pre["queued"]
+        alive = pre["alive"]
+        closed = pre["closed"]
         name = getattr(self, "name", None)
         pid = getattr(self, "pid", None)
         system = getattr(
@@ -1610,6 +2112,20 @@ class TerminalSession:
 
         # Exited short-circuit: no OS query needed.
         if not alive or closed:
+            raw_tree = {
+                "supported": False,
+                "method": None,
+                "shell_pid": pid,
+                "children": [],
+                "foreground": None,
+                "foreground_note": (
+                    _FOREGROUND_NOTE_PHASE1
+                ),
+                "error": (
+                    "session exited; no observation "
+                    "attempted"
+                ),
+            }
             return {
                 "name": name,
                 "pid": pid,
@@ -1625,41 +2141,26 @@ class TerminalSession:
                 "created_wall": created_wall,
                 "last_submit_mono": last_submit_mono,
                 "last_output_mono": last_output_mono,
-                "process_tree": {
-                    "supported": False,
-                    "method": None,
-                    "shell_pid": pid,
-                    "children": [],
-                    "foreground": None,
-                    "foreground_note": (
-                        _FOREGROUND_NOTE_PHASE1
-                    ),
-                    "error": (
-                        "session exited; no observation "
-                        "attempted"
-                    ),
-                },
+                "process_tree": (
+                    _sanitize_process_tree_for_dashboard(
+                        raw_tree,
+                        include_args=include_process_args,
+                    )
+                ),
             }
 
-        # Positive busy evidence without OS query.
-        if script_running:
-            busy_evidence = "script_running"
-            busy_detail = (
-                "a Python script job is registered and "
-                "its completion marker is unobserved"
-            )
-        elif queued > 0:
-            busy_evidence = "queued_writes"
-            busy_detail = (
-                f"{queued} write(s) queued for delivery"
-            )
-        else:
-            busy_evidence = None
-            busy_detail = ""
-
         process_tree: dict | None = None
-        if include_processes and pid is not None:
-            # OUTSIDE LOCKS: safe to block up to timeout.
+        # Valid PID excludes bool (bool is int subclass)
+        # and non-positive values; anything else is
+        # missing/invalid and must fail, never succeed
+        # with zero children (observer not invoked).
+        pid_valid = (
+            isinstance(pid, int)
+            and not isinstance(pid, bool)
+            and pid > 0
+        )
+        # OUTSIDE LOCKS: safe to block up to timeout.
+        if include_processes and pid_valid:
             try:
                 if callable(observer):
                     observed = observer(pid, process_timeout)
@@ -1676,7 +2177,7 @@ class TerminalSession:
                     )
             except Exception as exc:
                 process_tree = {
-                    "supported": False,
+                    "supported": True,
                     "method": None,
                     "shell_pid": pid,
                     "children": [],
@@ -1686,15 +2187,24 @@ class TerminalSession:
                     ),
                     "error": f"observer failed: {exc}",
                 }
-        elif pid is None:
+        elif not pid_valid:
+            # Missing/invalid shell PID is observation
+            # FAILURE, never successful zero children.
             process_tree = {
-                "supported": False,
-                "method": None,
+                "supported": True,
+                "method": (
+                    "ps"
+                    if system in ("Darwin", "Linux")
+                    else None
+                ),
                 "shell_pid": pid,
                 "children": [],
                 "foreground": None,
                 "foreground_note": _FOREGROUND_NOTE_PHASE1,
-                "error": "shell PID unknown",
+                "error": (
+                    "shell PID missing or invalid; cannot "
+                    "attribute descendants"
+                ),
             }
         else:
             process_tree = {
@@ -1709,7 +2219,62 @@ class TerminalSession:
 
         assert process_tree is not None
 
-        # Decide health from evidence (never silence).
+        # REVALIDATE cached state after the blocking OS
+        # query: the session may have exited, started a
+        # script, queued/dequeued writes, or observed
+        # output while we were blocked. Fresh values win.
+        post = _read_cached()
+        script_running = post["script_running"]
+        queued = post["queued"]
+        alive = post["alive"]
+        closed = post["closed"]
+        last_submit_mono = post["last_submit_mono"]
+        last_output_mono = post["last_output_mono"]
+
+        # Exit observed during query wins over all.
+        if not alive or closed:
+            raw_tree_exit = process_tree
+            return {
+                "name": name,
+                "pid": pid,
+                "alive": False,
+                "health": "exited",
+                "evidence": "session_exited",
+                "evidence_detail": (
+                    "session exited during process "
+                    "observation; post-query state wins"
+                ),
+                "script_running": script_running,
+                "queued_writes": queued,
+                "created_wall": created_wall,
+                "last_submit_mono": last_submit_mono,
+                "last_output_mono": last_output_mono,
+                "process_tree": (
+                    _sanitize_process_tree_for_dashboard(
+                        raw_tree_exit,
+                        include_args=include_process_args,
+                    )
+                ),
+            }
+
+        # Positive busy evidence (post-query values).
+        if script_running:
+            busy_evidence = "script_running"
+            busy_detail = (
+                "a Python script job is registered and "
+                "its completion marker is unobserved"
+            )
+        elif queued > 0:
+            busy_evidence = "queued_writes"
+            busy_detail = (
+                f"{queued} write(s) queued for delivery"
+            )
+        else:
+            busy_evidence = None
+            busy_detail = ""
+
+        # Decide health from evidence (never silence,
+        # never zero-descendants-as-idle).
         if busy_evidence is not None:
             health = "busy"
             evidence = busy_evidence
@@ -1728,20 +2293,45 @@ class TerminalSession:
                 evidence = "observation_failed"
             detail = str(process_tree.get("error"))
         elif process_tree.get("children"):
-            health = "busy"
-            evidence = "child_processes"
-            detail = (
-                f"{len(process_tree['children'])} child "
-                "process(es) of shell observed via "
-                f"{process_tree.get('method')}"
-            )
+            try:
+                n_children = len(process_tree["children"])
+            except Exception:
+                n_children = 0
+            if n_children > 0:
+                health = "busy"
+                evidence = "child_processes"
+                detail = (
+                    f"{n_children} descendant "
+                    "process(es) of shell observed via "
+                    f"{process_tree.get('method')}"
+                )
+            else:
+                health = "unknown"
+                evidence = "no_descendants_observed"
+                detail = (
+                    "OS shows zero descendants at snapshot "
+                    f"instant via {process_tree.get('method')} "
+                    "and no script/queued work, but shell "
+                    "builtins/functions, dequeued/in-flight "
+                    "writes, and jobs forked during the "
+                    "query are invisible. Not proof of idle; "
+                    "not GC eligible. Idle requires positive "
+                    "safe prompt/completion evidence (phase 1 "
+                    "unavailable)."
+                )
         elif process_tree.get("supported"):
-            health = "idle"
-            evidence = "no_child_processes"
+            health = "unknown"
+            evidence = "no_descendants_observed"
             detail = (
-                "OS positively shows zero child processes "
-                f"via {process_tree.get('method')} and no "
-                "script/queued work"
+                "OS shows zero descendants at snapshot "
+                f"instant via {process_tree.get('method')} "
+                "and no script/queued work, but shell "
+                "builtins/functions, dequeued/in-flight "
+                "writes, and jobs forked during the query "
+                "are invisible. Not proof of idle; not GC "
+                "eligible. Idle requires positive safe "
+                "prompt/completion evidence (phase 1 "
+                "unavailable)."
             )
         else:
             health = "unknown"
@@ -1763,24 +2353,35 @@ class TerminalSession:
             "created_wall": created_wall,
             "last_submit_mono": last_submit_mono,
             "last_output_mono": last_output_mono,
-            "process_tree": process_tree,
+            "process_tree": (
+                _sanitize_process_tree_for_dashboard(
+                    process_tree,
+                    include_args=include_process_args,
+                )
+            ),
         }
 
     def observability_snapshot(
         self,
         include_processes: bool = True,
         process_timeout: float = PROCESS_OBSERVE_TIMEOUT,
+        include_process_args: bool = False,
     ) -> dict:
         """Combined activity + health + replay cursors.
 
         Convenience for dashboard polling: fast cached
         activity plus evidence-based health. OS query (if
         any) runs outside locks; PTY never touched.
+        Health never reports idle in phase 1; zero
+        descendants is unknown/`no_descendants_observed`
+        and never GC eligible. Process args are redacted
+        by default (see health_snapshot).
         """
         activity = self.activity_snapshot()
         health = self.health_snapshot(
             include_processes=include_processes,
             process_timeout=process_timeout,
+            include_process_args=include_process_args,
         )
         return {
             "activity": activity,

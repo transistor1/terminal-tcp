@@ -511,9 +511,14 @@ class ConcurrencyTests(unittest.TestCase):
                     activity = stub.activity_snapshot()
                     self.assertIn("replay_head_seq", activity)
                     health = stub.health_snapshot()
+                    # CORRECTION: idle is not returned in
+                    # phase 1; zero descendants is unknown.
                     self.assertIn(
                         health["health"],
-                        ("busy", "idle", "unknown", "exited"),
+                        ("busy", "unknown", "exited"),
+                    )
+                    self.assertNotEqual(
+                        health["health"], "idle"
                     )
                     replay = stub.read_replay_since(
                         max(0, activity["replay_head_seq"] - 5)
@@ -701,14 +706,30 @@ class HealthUnknownTests(unittest.TestCase):
         )
 
     def test_no_children_means_idle_with_evidence(self):
+        # CORRECTION (coordinator needs_work): zero
+        # descendants is NOT proof of idle (shell
+        # builtins/functions, in-flight writes, jobs
+        # forked during query are invisible). Phase 1 has
+        # no positive safe prompt/completion evidence, so
+        # this state is unknown with explicit
+        # no-descendants evidence, never GC eligible.
+        # Test name preserved for lineage.
         stub = make_stub()
         stub._process_observer = idle_observer
         health = stub.health_snapshot()
-        self.assertEqual(health["health"], "idle")
+        self.assertEqual(health["health"], "unknown")
         self.assertEqual(
-            health["evidence"], "no_child_processes"
+            health["evidence"], "no_descendants_observed"
         )
-        self.assertIn("zero child", health["evidence_detail"])
+        self.assertIn(
+            "zero descendants", health["evidence_detail"]
+        )
+        self.assertIn(
+            "Not proof of idle", health["evidence_detail"]
+        )
+        self.assertIn(
+            "not GC eligible", health["evidence_detail"]
+        )
 
     def test_unsupported_means_unknown_never_idle(self):
         stub = make_stub()
@@ -795,7 +816,14 @@ class HealthUnknownTests(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "deadlock: lock held")
         self.assertEqual(errors, [])
         self.assertEqual(len(done), 1)
-        self.assertEqual(done[0]["health"], "idle")
+        # CORRECTION: zero descendants is unknown, not
+        # idle (see test_no_children...). Lock-freedom is
+        # what this test proves; health value follows the
+        # corrected rule.
+        self.assertEqual(done[0]["health"], "unknown")
+        self.assertEqual(
+            done[0]["evidence"], "no_descendants_observed"
+        )
 
 
 class ProcessObserverTests(unittest.TestCase):
@@ -895,7 +923,15 @@ class ObservabilitySnapshotTests(unittest.TestCase):
             snap["replay"]["head_seq"],
             snap["activity"]["replay_head_seq"],
         )
-        self.assertEqual(snap["health"]["health"], "idle")
+        # CORRECTION: zero descendants is unknown, not
+        # idle (see HealthUnknownTests).
+        self.assertEqual(
+            snap["health"]["health"], "unknown"
+        )
+        self.assertEqual(
+            snap["health"]["evidence"],
+            "no_descendants_observed",
+        )
         # Late-join note is non-empty and mentions gaps.
         self.assertIn("gap", snap["late_join_note"].lower())
 
