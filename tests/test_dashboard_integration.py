@@ -259,6 +259,10 @@ class CLIMainEntryCase(unittest.TestCase):
                 server,
                 "CLI did not start dashboard_server",
             )
+            self.assertEqual(
+                server.request_queue_size,
+                64,
+            )
             port = server.server_address[1]
 
             # The import-based registry is a SEPARATE empty
@@ -372,11 +376,12 @@ class CLIMainEntryCase(unittest.TestCase):
             )
             return status
 
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=20
-        ) as pool:
-            statuses = list(pool.map(one, range(20)))
-        self.assertEqual(statuses, [200] * 20)
+        for _round in range(5):
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=20
+            ) as pool:
+                statuses = list(pool.map(one, range(20)))
+            self.assertEqual(statuses, [200] * 20)
 
 
 class CLIRegistryInjectionCase(unittest.TestCase):

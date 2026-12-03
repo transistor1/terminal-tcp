@@ -50,6 +50,7 @@ from dashboard.server import (
     DashboardApp,
     DashboardConfig,
     DashboardHandler,
+    DashboardServer,
     DashboardSessionSource,
     start_dashboard,
     stop_dashboard,
@@ -1137,10 +1138,23 @@ class DashboardCase(unittest.TestCase):
         self.assertEqual(
             DASHBOARD_MAX_CONCURRENT_REQUESTS, 32
         )
+        self.assertEqual(
+            max(64, DASHBOARD_MAX_CONCURRENT_REQUESTS), 64
+        )
         self.assertGreater(DASHBOARD_SOCKET_TIMEOUT, 0)
         self.assertEqual(
             DashboardHandler.timeout, DASHBOARD_SOCKET_TIMEOUT
         )
+
+    def test_http_listen_backlog_scales_with_concurrency(self):
+        server = DashboardServer(
+            DashboardConfig(enabled=True, port=0, token=TOKEN),
+            max_concurrent_requests=96,
+        )
+        try:
+            self.assertEqual(server.request_queue_size, 96)
+        finally:
+            server.server_close()
 
     # -- live HTTP wiring (optional) ------------------------
 

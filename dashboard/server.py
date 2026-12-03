@@ -1199,6 +1199,10 @@ class DashboardServer(ThreadingHTTPServer):
         self._request_sem = threading.Semaphore(
             max_concurrent_requests
         )
+        # ThreadingHTTPServer's default listen backlog is only
+        # 5. Keep a useful burst queue behind the bounded handler
+        # pool, and scale it up if a caller configures more slots.
+        self.request_queue_size = max(64, max_concurrent_requests)
         self._socket_timeout = socket_timeout
         # The handler reapplies its own timeout in setup(),
         # so a per-server subclass carries the configured
